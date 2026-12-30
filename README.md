@@ -17,11 +17,14 @@ clang. After that only the C compiler is needed, and a program that was made
 needs nothing. `CC` and `CFLAGS` choose another compiler and other options:
 `CC=gcc CFLAGS=-O3 bin/tsugi-native hello.wasm`.
 
-It has been tried on macOS on an Apple chip, and nowhere else yet. There
-`make test` runs 561 of tsugi's golden tests and examples as native programs,
-each twice, the second time with a collection after every 128 KiB, and all of
-them print what they should. Those for JavaScript are not among them, nor are
-`trap` and `world_url`, which want more than to be run and compared.
+It runs on Linux, on x86-64 and arm64, and on macOS on an Apple chip, by GCC and
+by clang. `make test` runs 561 of tsugi's golden tests and examples as native
+programs, each twice, the second time with a collection after every 128 KiB, and
+all of them print what they should. Those for JavaScript are not among them, nor
+are `trap` and `world_url`, which want more than to be run and compared.
+[A workflow](.github/workflows/linux.yml) does that on Linux for each push, and
+has tsugi's compiler, made native, build itself. On macOS all of them were run
+with clang, and some with GCC.
 
 ## What it is
 
@@ -81,7 +84,7 @@ a larger one: the compiler with `TSUGI_GC_STEP=1610612736`, which is 1.5 GB.
 
 ## What is left
 
-- Linux, and an x86-64 machine.
+- A Mac with an Intel chip, which nobody has tried.
 - Collecting by a better measure than a fixed step, giving back to the system
   what small objects took, and objects that the C compiler refers to only by an
   address past their end.
