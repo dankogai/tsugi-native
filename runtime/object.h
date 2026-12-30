@@ -29,10 +29,16 @@ enum { PAGES = 1 << 19 };
 // and 8 KiB. What is larger has pages of its own.
 enum { CLASSES = 37, LARGEST = 8192 };
 
-// How many bytes are made, at the least, from one collection to the next, if
-// TSUGI_GC_STEP in the environment does not say. A program that keeps much and
-// loses little is faster with more.
-#define STEP (256ull << 20)
+// How many bytes are made from one collection to the next: STEP_TIMES as many
+// as the last one kept, so that to mark those is little beside what the
+// program does meanwhile. It is no less than STEP_LEAST, for a program that
+// keeps little is the faster the more of it stays in the processor's cache,
+// and no more than STEP_MOST. If TSUGI_GC_STEP in the environment says a
+// number, it is that one. But it is never less than was kept, or a program that
+// keeps much would do little but mark it.
+#define STEP_LEAST (32ull << 20)
+#define STEP_MOST (1ull << 30)
+#define STEP_TIMES 6
 
 enum { UNUSED, CELLS, LARGE, LARGE_REST };
 
@@ -42,7 +48,7 @@ static struct {
   u32 unusedFrom;  // no page before this is unused
   u64 made;        // bytes, since the last collection
   u64 step;        // how many to make before the next
-  u64 least;       // and no fewer than so many
+  u64 said;        // the same, if the environment says it, or 0
   u64 kept;        // how many the last one kept
   u64 collections;
   u8 *stackStart;
@@ -62,6 +68,7 @@ static struct {
 static struct {
   u8 *next, *end;
   u32 size;
+  u32 part;        // 1 / size, in parts of 2 to the 32nd, and rounded up
   u32 page, cell;  // where the run of free cells ended
   u32 sweep;       // the pages before this one have been looked at
 } classes[CLASSES];
@@ -76,23 +83,37 @@ static inline u32 classOf(u64 size) {
   return size <= 1024 ? 33 : size <= 2048 ? 34 : size <= 4096 ? 35 : 36;
 }
 
+static u64 nextStep(void) {
+  u64 step = heap.said;
+  if (!step) {
+    step = heap.kept * STEP_TIMES;
+    if (step < STEP_LEAST) step = STEP_LEAST;
+    if (step > STEP_MOST) step = STEP_MOST;
+  }
+  return step > heap.kept ? step : heap.kept;
+}
+
 static void heapStart(void *stackStart) {
   heap.stackStart = stackStart;
   heap.start = mmap(0, (u64)PAGES << PAGE_BITS, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (heap.start == MAP_FAILED) trap("there is no room for the heap");
   char *said = getenv("TSUGI_GC_STEP");
-  heap.least = said ? strtoull(said, 0, 10) : 0;
-  if (!heap.least) heap.least = STEP;
-  heap.step = heap.least;
+  heap.said = said ? strtoull(said, 0, 10) : 0;
+  heap.step = nextStep();
   for (u32 i = 1; i <= 32; i++) classes[i].size = i * 16;
   for (u32 i = 33; i < CLASSES; i++) classes[i].size = 1024u << (i - 33);
-  for (u32 i = 0; i < CLASSES; i++) classes[i].page = PAGES;
+  for (u32 i = 0; i < CLASSES; i++) {
+    classes[i].page = PAGES;
+    if (i) classes[i].part = (u32)(((1ull << 32) - 1) / classes[i].size + 1);
+  }
   pending.room = 1 << 12;
   pending.items = malloc(pending.room * sizeof(u8 *));
 }
 
-// Marks the object that `p` is in, if it is in one.
+// Marks the object that `p` is in, if it is in one. It does not look at the
+// object, which is most likely not in the processor's cache, but asks for it to
+// be there by the time that its turn comes.
 static inline void mark(u8 *p) {
   u64 from = (u64)(p - heap.start);
   if (from >= (u64)heap.end << PAGE_BITS) return;
@@ -105,10 +126,10 @@ static inline void mark(u8 *p) {
     heap.kept += (u64)pages[k].length << PAGE_BITS;
   } else if (pages[k].state == CELLS) {
     u32 size = classes[pages[k].class].size;
-    u32 i = (u32)(from & (PAGE - 1)) / size;
+    // The same as to divide by the size, and it is exact below a page.
+    u32 i = (u32)((from & (PAGE - 1)) * classes[pages[k].class].part >> 32);
     if (i >= PAGE / size || pages[k].marks[i]) return;
     object += (u64)i * size;
-    if (!HEAD(object)->type) return;
     pages[k].marks[i] = 1;
     heap.kept += size;
   } else {
@@ -119,20 +140,40 @@ static inline void mark(u8 *p) {
     pending.items = realloc(pending.items, pending.room * sizeof(u8 *));
     if (!pending.items) trap("out of memory");
   }
+  __builtin_prefetch(object);
   pending.items[pending.count++] = object;
 }
 
+static void markWithin(u8 *object) {
+  // A cell that is free has nothing in it, though something may look like the
+  // address of it.
+  if (!HEAD(object)->type) return;
+  const Layout *layout = &layouts[HEAD(object)->type - 1];
+  if (layout->kind == OBJECT) {
+    for (u32 i = 0; i < layout->count; i++) {
+      mark(*(R *)(object + layout->refs[i]));
+    }
+  } else if (layout->kind == ARRAY_OF_REFS) {
+    R *elements = ELEMENTS(R, object);
+    for (u32 i = 0, n = HEAD(object)->count; i < n; i++) mark(elements[i]);
+  }
+}
+
+// Each that is pending waits for some others to go before it, while the
+// processor fetches it.
 static void markPending(void) {
-  while (pending.count) {
-    u8 *object = pending.items[--pending.count];
-    const Layout *layout = &layouts[HEAD(object)->type - 1];
-    if (layout->kind == OBJECT) {
-      for (u32 i = 0; i < layout->count; i++) {
-        mark(*(R *)(object + layout->refs[i]));
-      }
-    } else if (layout->kind == ARRAY_OF_REFS) {
-      R *elements = ELEMENTS(R, object);
-      for (u32 i = 0, n = HEAD(object)->count; i < n; i++) mark(elements[i]);
+  enum { AHEAD = 16 };
+  u8 *next[AHEAD] = {0};
+  for (u32 i = 0, none = 0; none < AHEAD; i = (i + 1) % AHEAD) {
+    u8 *object = next[i];
+    next[i] = 0;
+    if (object) markWithin(object);
+    if (pending.count) {
+      next[i] = pending.items[--pending.count];
+      __builtin_prefetch(next[i]);
+      none = 0;
+    } else {
+      none++;
     }
   }
 }
@@ -175,7 +216,7 @@ APART static void collect(void) {
     classes[i].page = PAGES;
   }
   heap.made = heap.unusedFrom = 0;
-  heap.step = heap.kept > heap.least ? heap.kept : heap.least;
+  heap.step = nextStep();
   // Not to return by a jump, or the registers might not have been kept.
   __asm__ volatile("");
 }

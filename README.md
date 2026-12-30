@@ -18,13 +18,13 @@ needs nothing. `CC` and `CFLAGS` choose another compiler and other options:
 `CC=gcc CFLAGS=-O3 bin/tsugi-native hello.wasm`.
 
 It runs on Linux, on x86-64 and arm64, and on macOS on an Apple chip, by GCC and
-by clang. `make test` runs 561 of tsugi's golden tests and examples as native
-programs, each twice, the second time with a collection after every 128 KiB, and
-all of them print what they should. Those for JavaScript are not among them, nor
-are `trap` and `world_url`, which want more than to be run and compared.
-[A workflow](.github/workflows/linux.yml) does that on Linux for each push, and
-has tsugi's compiler, made native, build itself. On macOS all of them were run
-with clang, and some with GCC.
+by clang. `make test` runs tsugi's golden tests and examples as native programs,
+566 of them in tsugi 0.7.13, each twice, the second time with a collection after
+every 128 KiB, or as much as was kept if that is more, and all of them print
+what they should. Those for JavaScript are not among them, nor are `trap` and
+`world_url`, which want more than to be run and compared.
+[A workflow](.github/workflows/linux.yml) does that on Linux for each push, with
+tsugi 0.7.12, and has tsugi's compiler, made native, build itself.
 
 ## What it is
 
@@ -49,23 +49,25 @@ took this long, where the same in C takes 1:
 
 |                                        | Time |
 | -------------------------------------- | ---- |
-| tsugi-native with clang 21             | 1.30 |
-| tsugi-native with GCC 15               | 1.21 |
+| tsugi-native with clang 21             | 1.25 |
+| tsugi-native with GCC 15               | 1.17 |
 | wasmtime 52, the module compiled ahead | 2.30 |
 
-tsugi's own compiler, 4.5 MB of wasm, is 14 MB of C, and takes `clang -O1` some
-30 seconds. It then builds itself, byte for byte, in 3.1 seconds with
-`TSUGI_GC_STEP` as below, and in 5.7 without.
+tsugi's own compiler, 4.5 MB of wasm, is 14 MB of C, and takes `clang -O2` some
+40 seconds. It then builds itself, byte for byte, in 3.1 seconds, where it takes
+4.5 under wasmtime.
 
 ## The collector
 
 It marks and sweeps, and moves nothing. The stack and the registers it reads as
 they are: whatever could be the address of an object keeps that.
 
-It collects after every 256 MB that a program makes, or as much as the program
-kept the last time if that is more. `TSUGI_GC_STEP` in the environment is
-another number of bytes to begin with. A program that keeps much is faster with
-a larger one: the compiler with `TSUGI_GC_STEP=1610612736`, which is 1.5 GB.
+It collects when a program has made six times as much as it kept the last time,
+but no less than 32 MB, and no more than 1 GB unless it kept more than that. So
+a program that keeps little takes some 40 MB, and one that keeps much takes a
+few times what it keeps: the compiler takes 1.6 GB. With `TSUGI_GC_STEP` in the
+environment it collects each time that so many bytes were made, or as many as it
+kept if that is more: `TSUGI_GC_STEP=16777216` takes less memory, and more time.
 
 ## Where things are
 
@@ -85,9 +87,8 @@ a larger one: the compiler with `TSUGI_GC_STEP=1610612736`, which is 1.5 GB.
 ## What is left
 
 - A Mac with an Intel chip, which nobody has tried.
-- Collecting by a better measure than a fixed step, giving back to the system
-  what small objects took, and objects that the C compiler refers to only by an
-  address past their end.
+- Giving back to the system what small objects took, and objects that the C
+  compiler refers to only by an address past their end.
 - The C in several files, compiled side by side.
 
 The plan is under "Native programs" in tsugi's
