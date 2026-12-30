@@ -1,0 +1,82 @@
+# tsugi's golden tests as native programs, and tsugi's compiler as one, on
+# Linux: on an x86-64 machine and an arm64 one, by GCC and by clang. Eight
+# machines share the tests of each, as TESTS tells tests/golden.sh.
+name: Linux
+
+on:
+  push:
+    paths-ignore: ["**.md", LICENSE]
+  pull_request:
+    paths-ignore: ["**.md", LICENSE]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch stops the run before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TSUGI: ${{ github.workspace }}/tsugi/bin/tsugi
+
+jobs:
+  # The compiler, made native, builds itself into the module it was made of.
+  compiler:
+    name: compiler (${{ matrix.os }}, ${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        cc: [gcc, clang]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CC: ${{ matrix.cc }}
+    steps: &made
+      - uses: actions/checkout@v7
+      # A release of tsugi, for its tests change with it.
+      - uses: actions/checkout@v7
+        with:
+          repository: dankogai/tsugi
+          ref: v0.7.12
+          path: tsugi
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: "51.0.0"
+      - name: The translator translates itself
+        run: |
+          $CC --version | head -1
+          make
+          build/translate build/translate.wasm build/again.c
+          cmp build/translate.c build/again.c
+      - name: The compiler builds itself
+        if: ${{ !matrix.part }}
+        env:
+          CFLAGS: -O1
+          TSUGI_GC_STEP: 1610612736
+        run: |
+          bin/tsugi-native tsugi/bootstrap/tsugi.wasm build/compiler
+          cd tsugi
+          time ../build/compiler build compiler/main.tsugi ../build/tsugi.wasm
+          cmp ../build/tsugi.wasm bootstrap/tsugi.wasm
+      - name: The golden tests
+        if: ${{ matrix.part }}
+        env:
+          TESTS: ${{ matrix.part }}/8
+        run: make test
+
+  tests:
+    name: tests ${{ matrix.part }}/8 (${{ matrix.os }}, ${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        cc: [gcc, clang]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CC: ${{ matrix.cc }}
+    steps: *made
