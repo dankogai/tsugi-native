@@ -937,13 +937,17 @@ export let translate(m:Module):Bytes {
   for f in 0 ..< m.codes.count { out ++= function(m, f) }
   out ++= 'static void globals(void) {\n'
   for i in 0 ..< m.globals.count { out ++= global(m, i) }
-  out ++= '}\nint main(int argc, char **argv) {\n' ++
-    'start(argc, argv, __builtin_frame_address(0));\nglobals();\n'
+  // The collector reads the stack from the frame of `main` down, and what
+  // `main` has itself may be above that: so the program is in a function apart.
+  out ++= '}\nAPART static void inside(void) {\nglobals();\n'
   if let f = m.starting { out ++= functionName(m, f) ++ '();\n' }
   if let f = m.exports['_start'] {
     out ++= functionName(m, f) ++ '();\n'
   } else {
     stop('it has no `_start`: was it built with `--lib`?')
   }
-  out ++ 'return 0;\n}\n'
+  out ++ '}\nint main(int argc, char **argv) {\n' ++
+    'start(argc, argv, __builtin_frame_address(0));\ninside();\n' ++
+    // Not to end by a jump there, which would give up the frame of `main`.
+    '__asm__ volatile("");\nreturn 0;\n}\n'
 }
