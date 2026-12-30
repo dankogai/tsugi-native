@@ -1,0 +1,949 @@
+// A module as a program in C.
+//
+// WebAssembly works on a stack, and C on expressions, so what is on the stack
+// is kept here as the text of an expression. One that only works something out
+// waits there until it is wanted; one that does something, or reads what may
+// change, is given a name of its own in its place, `t1`, `t2` and so on, so
+// that all is done in the order it was written.
+//
+// The names in what is written, each with a number after it:
+//   fn a function     g  a global       d  data           T  a type's struct
+//   F  a function's type                E  an element of an array's type
+//   l  a parameter or a local           t  what was worked out on the way
+//   b  the result of a block            L  where a block is left, or a loop
+//                                          goes on
+//   y  a `try_table`
+
+use { Kind, Module, Reader, Shape, Span, hex, num, outside, refuse, stop }
+  from './wasm.tsugi'
+use { extracts, replaces, stores, table } from './ops.tsugi'
+
+let cType(kind:Kind):Bytes {
+  match kind {
+    .i32 => 'u32',
+    .i64 => 'u64',
+    .f32 => 'f32',
+    .f64 => 'f64',
+    .v128 => 'v128',
+    .i8 => 'u8',
+    .i16 => 'u16',
+    .ref(_, _) => 'R',
+  }
+}
+
+// What is on the stack: its type, the expression, and which locals are read
+// in that.
+struct Value { .kind:Kind, .text:Bytes, .locals:[I64] = [] }
+
+enum Word { .body, .block, .loop, .choice, .attempt }
+
+// A block that is not closed yet.
+//   result  what it leaves on the stack
+//   height  of the stack where it began
+//   label   the number of its `L`, `b` and `y`
+//   used    whether anything goes to the label
+//   passed  of an `if`: whether it is passed by the part that is not open, the
+//           `else` before there is one, and what stands before the `else` then
+struct Frame {
+  .word:Word,
+  .result:Kind?,
+  .height:I64,
+  .label:I64,
+  .used:Bool = false,
+  .passed:Bool = false,
+}
+
+// An expression longer than this is given a name, or one within another within
+// another would be copied again and again.
+let longest = 160
+
+// The code of one function.
+struct Body {
+  .module:Module,
+  .code:Reader,
+  .out:Bytes = '',
+  .locals:[Kind] = [],
+  .stack:[Value] = [],
+  .frames:[Frame] = [],
+  .names:I64 = 0,
+  // Whether it has a `try_table`: its locals must then outlive a jump.
+  .attempts:Bool = false,
+  // What was read after the code of an instruction.
+  .a:I64 = 0,
+  .b:I64 = 0,
+  .kind:Kind? = nil,
+  .lanes:Bytes = '',
+}
+
+extend Body {
+  var .fresh():I64 {
+    .names += 1
+    .names
+  }
+
+  var .line(text:Bytes) {
+    .out ++= text
+    .out ++= '\n'
+  }
+
+  // The instruction that comes next: its code, and what follows it.
+  var .next():I64 {
+    var code = .code.byte()
+    if code == 0xfb || code == 0xfc || code == 0xfd {
+      code = code * 256 + .code.u()
+    }
+    match code {
+      0x02 | 0x03 | 0x04 | 0x1f => {
+        let b = .code.byte()
+        .kind = if b == 0x40 { nil } else { .some(.code.kindOf(b)) }
+        if code == 0x1f {
+          // One `catch`, of a kind of exception, and where it goes.
+          if .code.u() != 1 || .code.byte() != 0 {
+            stop('a `try_table` of another kind')
+          }
+          .a = .code.u()
+          .b = .code.u()
+        }
+      }
+      0x41 | 0x42 | 0xd0 => { .a = .code.s() }
+      0x43 => { .a = .code.fixed(4) }
+      0x44 => { .a = .code.fixed(8) }
+      0x08 | 0x0c | 0x0d | 0x10 | 0x14 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 |
+      0x3f | 0x40 | 0xd2 | 0xd6 | 0xfc0b | 0xfb00 | 0xfb06 | 0xfb07 | 0xfb0b |
+      0xfb0c | 0xfb0d | 0xfb0e | 0xfb14 | 0xfb15 | 0xfb16 | 0xfb17 | 0xfd15 |
+      0xfd17 | 0xfd18 | 0xfd1a | 0xfd1b ... 0xfd22 => { .a = .code.u() }
+      0x28 ... 0x3e | 0xfd00 | 0xfd0b | 0xfc0a | 0xfb02 | 0xfb05 | 0xfb08 |
+      0xfb09 | 0xfb11 => {
+        .a = .code.u()
+        .b = .code.u()
+      }
+      0xfd0c => {
+        .a = .code.fixed(8)
+        .b = .code.fixed(8)
+      }
+      0xfd0d => {
+        .lanes = ''
+        for i in 0 ..< 16 { .lanes ++= ', ' ++ num(.code.byte()) }
+      }
+      0x00 | 0x01 | 0x05 | 0x0b | 0x0f | 0x1a | 0x1b | 0xd1 | 0xd3 | 0xd4 |
+      0xfb0f | 0xfb1a | 0xfb1b => {}
+      _ => {
+        if !table.has(code) { stop('the instruction ' ++ hex(code)) }
+      }
+    }
+    code
+  }
+
+  // The stack.
+
+  var .push(kind:Kind, text:Bytes, locals:[I64]) {
+    .stack.push(Value(kind: kind, text: text, locals: locals))
+    if text.count > longest { .name(.stack.count - 1) }
+  }
+
+  // Works `text` out here and now.
+  var .work(kind:Kind, text:Bytes) {
+    let name = 't' ++ num(.fresh())
+    .line(cType(kind) ++ ' ' ++ name ++ ' = ' ++ text ++ ';')
+    .stack.push(Value(kind: kind, text: name))
+  }
+
+  // Gives the value at the place `i` of the stack a name.
+  var .name(i:I64) {
+    let v = .stack[i]
+    let name = 't' ++ num(.fresh())
+    .line(cType(v.kind) ++ ' ' ++ name ++ ' = ' ++ v.text ++ ';')
+    .stack[i] = Value(kind: v.kind, text: name)
+  }
+
+  // Before the local `x` changes, or some way that may not be gone.
+  var .settle(x:I64) {
+    for i in 0 ..< .stack.count {
+      if .stack[i].locals.includes(x) { .name(i) }
+    }
+  }
+  var .settleAll() {
+    for i in 0 ..< .stack.count {
+      if .stack[i].locals.count > 0 { .name(i) }
+    }
+  }
+
+  var .pop():Value {
+    if .stack.count == 0 { return refuse('its stack is empty too soon') }
+    .stack.pop()
+  }
+
+  // As a text that may stand several times over: a name or a number.
+  var .popName():Value {
+    if .stack.count == 0 { return refuse('its stack is empty too soon') }
+    if .stack[-1].text.includes('(') { .name(.stack.count - 1) }
+    .stack.pop()
+  }
+
+  // `n` of them, the one that was there first first.
+  var .popMany(n:I64):[Value] {
+    let from = .stack.count - n
+    if from < 0 { return refuse('its stack is empty too soon') }
+    let out = .stack.sliced(from, .stack.count)
+    for _ in 0 ..< n { .stack.pop(); }
+    out
+  }
+
+  // The object or the array that is used next: a name, which is not null.
+  var .popObject():Bytes {
+    let v = .popName()
+    if let .ref(_, true) = v.kind { .line('notNull(' ++ v.text ++ ');') }
+    v.text
+  }
+
+  // Blocks.
+
+  var .open(word:Word) {
+    let label = .fresh()
+    if let kind = .kind {
+      if word != .loop { .line(cType(kind) ++ ' b' ++ num(label) ++ ';') }
+    }
+    .frames.push(Frame(
+      word: word,
+      result: .kind,
+      height: .stack.count,
+      label: label,
+      passed: word == .choice,
+    ))
+  }
+
+  // What is on the stack is the result of `frame`, if it has one.
+  var .leave(frame:Frame) {
+    if let _ = frame.result {
+      .line('b' ++ num(frame.label) ++ ' = ' ++ .pop().text ++ ';')
+    }
+  }
+
+  // Before a way out of the frames from the number `to` on: no `try_table`
+  // among those is on any more.
+  var .untry(to:I64) {
+    for i in to ..< .frames.count {
+      let frame = .frames[i]
+      if frame.word == .attempt {
+        .line('innermost = y' ++ num(frame.label) ++ '.outer;')
+        return
+      }
+    }
+  }
+
+  // The number, in `frames`, of the block that is `depth` blocks out.
+  let .target(depth:I64):I64 {
+    let to = .frames.count - 1 - depth
+    if to < 0 { return refuse('a branch out of its function') }
+    to
+  }
+
+  // Goes to the frame `to`, with the value `v` if that has a result.
+  var .go(to:I64, v:Value?) {
+    let frame = .frames[to]
+    .untry(to)
+    if frame.word == .body {
+      if let x = v {
+        .line('return ' ++ x.text ++ ';')
+      } else {
+        .line('return;')
+      }
+      return
+    }
+    if frame.word != .loop {
+      if let x = v { .line('b' ++ num(frame.label) ++ ' = ' ++ x.text ++ ';') }
+    }
+    .line('goto L' ++ num(frame.label) ++ ';')
+    .frames[to].used = true
+  }
+
+  // Whether a branch to the frame `to` hands over what is on the stack.
+  let .hands(to:I64):Bool {
+    let frame = .frames[to]
+    if frame.word == .loop { return false }
+    if let _ = frame.result { true } else { false }
+  }
+
+  // Past what cannot be reached, to the end of the block or to its `else`:
+  // gives the code of that.
+  var .skip():I64 {
+    var depth = 0
+    while true {
+      match .next() {
+        0x02 | 0x03 | 0x04 | 0x1f => { depth += 1 }
+        0x05 => { if depth == 0 { return 0x05 } }
+        0x0b => {
+          if depth == 0 { return 0x0b }
+          depth -= 1
+        }
+        _ => {}
+      }
+    }
+  }
+
+  // Everything up to the end of the function, and what it leaves there, if
+  // that is reached and it has a result.
+  var .run(result:Kind?):Value? {
+    .kind = result
+    .frames.push(Frame(word: .body, result: result, height: 0, label: 0))
+    // Whether what comes next can be reached.
+    var live = true
+    while true {
+      let code = if live { .next() } else { .skip() }
+      if code == 0x05 {
+        let last = .frames.count - 1
+        let frame = .frames[last]
+        if live { .leave(frame) }
+        .line('} else {')
+        .frames[last].passed = live
+        .cut(frame.height)
+        live = true
+      } else if code == 0x0b {
+        let frame = .frames.pop()
+        if frame.word == .body {
+          if !live { return nil }
+          return if let _ = result { .some(.pop()) } else { nil }
+        }
+        live = .close(frame, live)
+      } else {
+        live = .instruction(code)
+      }
+    }
+  }
+
+  var .cut(height:I64) {
+    while .stack.count > height { .stack.pop(); }
+  }
+
+  // The end of a block: whether what comes after it can be reached.
+  var .close(frame:Frame, live:Bool):Bool {
+    let label = num(frame.label)
+    if live && frame.word != .loop { .leave(frame) }
+    // A loop is left at its end alone, with what is on the stack there.
+    var last:Value? = nil
+    if live && frame.word == .loop {
+      if let _ = frame.result { last = .some(.pop()) }
+    }
+    if frame.word == .attempt {
+      if live { .line('innermost = y' ++ label ++ '.outer;') }
+      .line('}')
+    }
+    if frame.word != .loop { .line('}') }
+    if frame.used && frame.word != .loop { .line('L' ++ label ++ ':;') }
+    .cut(frame.height)
+    if let v = last {
+      .stack.push(v)
+      return true
+    }
+    if let kind = frame.result {
+      if frame.word != .loop {
+        .stack.push(Value(kind: kind, text: 'b' ++ label))
+      }
+    }
+    live || frame.word != .loop && frame.used || frame.passed
+  }
+
+  // All other instructions: whether what comes next can be reached.
+  var .instruction(code:I64):Bool {
+    if let op = table[code] {
+      let given = .popMany(op.takes.count)
+      var text = op.name ++ '('
+      var locals:[I64] = []
+      for i in 0 ..< given.count {
+        if i > 0 { text ++= ', ' }
+        text ++= given[i].text
+        for x in given[i].locals { if !locals.includes(x) { locals.push(x) } }
+      }
+      if (code >= 0x28 && code <= 0x35 || code == 0xfd00) && .b != 0 {
+        text ++= ' + ' ++ num(.b) ++ 'ull'
+      }
+      text ++= ')'
+      if op.effect {
+        .work(op.gives, text)
+      } else {
+        .push(op.gives, text, locals)
+      }
+      return true
+    }
+    if let name = stores[code] {
+      let v = .pop()
+      let at = .pop()
+      let more = if .b == 0 { '' } else { ' + ' ++ num(.b) ++ 'ull' }
+      .line(name ++ '(' ++ at.text ++ more ++ ', ' ++ v.text ++ ');')
+      return true
+    }
+    if code >= 0xfd00 { return .vector(code) }
+    if code >= 0xfb00 { return .object(code) }
+    .control(code)
+  }
+
+  var .vector(code:I64):Bool {
+    if let (name, kind) = extracts[code] {
+      let v = .pop()
+      .push(kind, name ++ '(' ++ v.text ++ ', ' ++ num(.a) ++ ')', v.locals)
+      return true
+    }
+    if let name = replaces[code] {
+      let x = .pop()
+      let v = .pop()
+      .push(.v128, name ++ '(' ++ v.text ++ ', ' ++ num(.a) ++ ', ' ++ x.text ++
+        ')', v.locals ++ x.locals)
+      return true
+    }
+    if code == 0xfd0c {
+      .push(.v128, 'v128_const(' ++ word(.a) ++ ', ' ++ word(.b) ++ ')', [])
+      return true
+    }
+    // i8x16.shuffle
+    let y = .pop()
+    let x = .pop()
+    .push(.v128, 'i8x16_shuffle(' ++ x.text ++ ', ' ++ y.text ++ .lanes ++ ')',
+      x.locals ++ y.locals)
+    true
+  }
+
+  // The element that the arrays of the type `t` hold.
+  let .element(t:I64):Kind {
+    match .module.types[t].shape {
+      .array(kind) => kind,
+      _ => refuse('an array that is none'),
+    }
+  }
+
+  let .fields(t:I64):[Kind] {
+    match .module.types[t].shape {
+      .object(fields) => fields,
+      _ => refuse('an object that is none'),
+    }
+  }
+
+  // Whether the reference `r`, a name, is of the type `t`. WebAssembly takes
+  // two types that are written alike for one, where here each is its own:
+  // tsugi never asks of one what was made as the other.
+  let .isOf(r:Bytes, t:I64):Bytes {
+    if let .function(_, _) = .module.types[t].shape {
+      return refuse('it asks for the type of a function')
+    }
+    let how = if .module.types[t].final { 'isOf(' } else { 'isKindOf(' }
+    how ++ r ++ ', ' ++ num(t) ++ ')'
+  }
+
+  var .object(code:I64):Bool {
+    let t = num(.a)
+    match code {
+      // struct.new
+      0xfb00 => {
+        let made = .a
+        let given = .popMany(.fields(made).count)
+        .work(.ref(made, false), 'object(' ++ t ++ ', sizeof(T' ++ t ++ '))')
+        let name = .stack[-1].text
+        for i in 0 ..< given.count {
+          .line('((T' ++ t ++ ' *)' ++ name ++ ')->a' ++ num(i) ++ ' = ' ++
+            given[i].text ++ ';')
+        }
+      }
+      // struct.get
+      0xfb02 => {
+        let r = .popObject()
+        .work(.fields(.a)[.b], '((T' ++ t ++ ' *)' ++ r ++ ')->a' ++ num(.b))
+      }
+      // struct.set
+      0xfb05 => {
+        let v = .pop()
+        let r = .popObject()
+        .line('((T' ++ t ++ ' *)' ++ r ++ ')->a' ++ num(.b) ++ ' = ' ++
+          v.text ++ ';')
+      }
+      // array.new, array.new_default
+      0xfb06 | 0xfb07 => {
+        let n = .popName().text
+        let sized = '(' ++ t ++ ', ' ++ n ++ ', sizeof(E' ++ t ++ '))'
+        if code == 0xfb07 {
+          .work(.ref(.a, false), 'arrayOfZeros' ++ sized)
+        } else {
+          let v = .popName().text
+          .work(.ref(.a, false), 'array' ++ sized)
+          .line('for (u32 i = 0; i < ' ++ n ++ '; i++) ELEMENT(E' ++ t ++
+            ', ' ++ .stack[-1].text ++ ', i) = ' ++ v ++ ';')
+        }
+      }
+      // array.new_fixed
+      0xfb08 => {
+        let given = .popMany(.b)
+        .work(.ref(.a, false), 'array(' ++ t ++ ', ' ++ num(.b) ++
+          ', sizeof(E' ++ t ++ '))')
+        let name = .stack[-1].text
+        for i in 0 ..< given.count {
+          .line('ELEMENT(E' ++ t ++ ', ' ++ name ++ ', ' ++ num(i) ++ ') = ' ++
+            given[i].text ++ ';')
+        }
+      }
+      // array.new_data
+      0xfb09 => {
+        let n = .pop()
+        let from = .pop()
+        let span = .module.datas[.b]
+        .work(.ref(.a, false), 'arrayOfData(' ++ t ++ ', ' ++ n.text ++
+          ', sizeof(E' ++ t ++ '), d' ++ num(.b) ++ ', ' ++
+          num(span.end - span.start) ++ ', ' ++ from.text ++ ')')
+      }
+      // array.get, and of narrower elements with a sign and without
+      0xfb0b | 0xfb0c | 0xfb0d => {
+        let i = .popName().text
+        let r = .popObject()
+        .line('within(' ++ r ++ ', ' ++ i ++ ');')
+        let kind = .element(.a)
+        let element = 'ELEMENT(E' ++ t ++ ', ' ++ r ++ ', ' ++ i ++ ')'
+        if code == 0xfb0b {
+          .work(kind, element)
+        } else if code == 0xfb0d {
+          .work(.i32, element)
+        } else {
+          let narrow = if let .i8 = kind { '(i8)' } else { '(i16)' }
+          .work(.i32, '(u32)(i32)' ++ narrow ++ element)
+        }
+      }
+      // array.set
+      0xfb0e => {
+        let v = .pop()
+        let i = .popName().text
+        let r = .popObject()
+        .line('within(' ++ r ++ ', ' ++ i ++ ');')
+        .line('ELEMENT(E' ++ t ++ ', ' ++ r ++ ', ' ++ i ++ ') = ' ++ v.text ++
+          ';')
+      }
+      // array.len: no array changes its own.
+      0xfb0f => {
+        let v = .popName()
+        if let .ref(_, true) = v.kind { .line('notNull(' ++ v.text ++ ');') }
+        .push(.i32, 'HEAD(' ++ v.text ++ ')->count', v.locals)
+      }
+      // array.copy
+      0xfb11 => {
+        let n = .pop().text
+        let j = .pop().text
+        let from = .popObject()
+        let i = .pop().text
+        let to = .popObject()
+        .line('arrayCopy(' ++ to ++ ', ' ++ i ++ ', ' ++ from ++ ', ' ++ j ++
+          ', ' ++ n ++ ', sizeof(E' ++ t ++ '));')
+      }
+      // ref.test, of what may be null and is not, and of what may be and is
+      0xfb14 | 0xfb15 => {
+        let v = .popName()
+        let null = if code == 0xfb15 { '1' } else { '0' }
+        .push(.i32, '(' ++ v.text ++ ' ? ' ++ .isOf(v.text, .a) ++ ' : ' ++
+          null ++ ')', v.locals)
+      }
+      // ref.cast, likewise
+      0xfb16 | 0xfb17 => {
+        let v = .popName()
+        let ok = if code == 0xfb16 {
+          v.text ++ ' && '
+        } else {
+          '!' ++ v.text ++ ' || '
+        }
+        .line('if (!LIKELY(' ++ ok ++ .isOf(v.text, .a) ++
+          ')) trap("a reference to another type");')
+        .stack.push(Value(
+          kind: .ref(.a, code == 0xfb17),
+          text: v.text,
+          locals: v.locals,
+        ))
+      }
+      // any.convert_extern, extern.convert_any: the same object.
+      0xfb1a | 0xfb1b => {
+        let v = .pop()
+        let null = if let .ref(_, true) = v.kind { true } else { false }
+        .stack.push(Value(
+          kind: .ref(outside, null),
+          text: v.text,
+          locals: v.locals,
+        ))
+      }
+      // memory.copy, memory.fill
+      0xfc0a | 0xfc0b => {
+        let n = .pop().text
+        let from = .pop().text
+        let to = .pop().text
+        let name = if code == 0xfc0a { 'memory_copy(' } else { 'memory_fill(' }
+        .line(name ++ to ++ ', ' ++ from ++ ', ' ++ n ++ ');')
+      }
+      _ => { stop('the instruction ' ++ hex(code)) }
+    }
+    true
+  }
+
+  // Calls `f`, a function of the type `t`.
+  var .call(f:Bytes, t:I64, given:[Value]) {
+    let text = f ++ '(' ++ given.map { $0.text }.joined(separator: ', ') ++ ')'
+    if let kind = resultOf(.module.types[t].shape) {
+      .work(kind, text)
+    } else {
+      .line(text ++ ';')
+    }
+  }
+
+  // Control, calls, variables, constants and references: whether what comes
+  // next can be reached.
+  var .control(code:I64):Bool {
+    let a = num(.a)
+    match code {
+      0x00 => {
+        .line('trap("unreachable");')
+        return false
+      }
+      0x01 => {}
+      0x02 | 0x03 => {
+        .settleAll()
+        .open(if code == 0x02 { .block } else { .loop })
+        .line(if code == 0x02 { '{' } else {
+          'L' ++ num(.frames[-1].label) ++ ':;'
+        })
+      }
+      0x04 => {
+        let condition = .pop().text
+        .settleAll()
+        .open(.choice)
+        .line('if (' ++ condition ++ ') {')
+      }
+      0x1f => {
+        // Where the exception is caught goes on from outside this block.
+        let to = .target(.b)
+        if .module.tags[.a] >= 0 && .hands(to) == false {
+          stop('an exception without a value')
+        }
+        .attempts = true
+        .settleAll()
+        .open(.attempt)
+        let y = 'y' ++ num(.frames[-1].label)
+        .line('{')
+        .line('Try ' ++ y ++ ';')
+        .line(y ++ '.outer = innermost;')
+        .line('innermost = &' ++ y ++ ';')
+        .line('if (_setjmp(' ++ y ++ '.at)) {')
+        // `raise_` has left this one already.
+        let mine = .frames.pop()
+        .go(to, .some(Value(kind: .ref(0, false), text: 'raised')))
+        .frames.push(mine)
+        .line('} else {')
+      }
+      0x08 => {
+        .line('raise_(' ++ .pop().text ++ ');')
+        return false
+      }
+      0x0c => {
+        let to = .target(.a)
+        .go(to, if .hands(to) { .some(.pop()) } else { nil })
+        return false
+      }
+      0x0d => {
+        let to = .target(.a)
+        let condition = .pop().text
+        .line('if (' ++ condition ++ ') {')
+        // What it hands over stays on the stack if it does not go.
+        .go(to, if .hands(to) { .some(.stack[-1]) } else { nil })
+        .line('}')
+      }
+      0x0f => {
+        .go(0, if .hands(0) { .some(.pop()) } else { nil })
+        return false
+      }
+      0x10 => {
+        let f = .a
+        let t = .module.funcs[f]
+        let given = .popMany(paramsOf(.module.types[t].shape).count)
+        .call(functionName(.module, f), t, given)
+        if f < .module.imports.count &&
+          .module.imports[f].name == 'proc_exit' {
+          return false
+        }
+      }
+      0x14 => {
+        let t = .a
+        let r = .popObject()
+        let given = .popMany(paramsOf(.module.types[t].shape).count)
+        .call('((F' ++ a ++ ')' ++ r ++ ')', t, given)
+      }
+      0x1a => { .pop(); }
+      0x1b => {
+        let condition = .popName()
+        let y = .pop()
+        let x = .pop()
+        .push(x.kind, '(' ++ condition.text ++ ' ? ' ++ x.text ++ ' : ' ++
+          y.text ++ ')', condition.locals ++ x.locals ++ y.locals)
+      }
+      0x20 => { .push(.locals[.a], 'l' ++ a, [.a]) }
+      0x21 => {
+        let v = .pop()
+        .settle(.a)
+        .line('l' ++ a ++ ' = ' ++ v.text ++ ';')
+      }
+      0x22 => {
+        let v = .pop()
+        .settle(.a)
+        .line('l' ++ a ++ ' = ' ++ v.text ++ ';')
+        .push(v.kind, 'l' ++ a, [.a])
+      }
+      0x23 => { .work(.module.globals[.a].kind, 'g' ++ a) }
+      0x24 => { .line('g' ++ a ++ ' = ' ++ .pop().text ++ ';') }
+      0x3f => { .work(.i32, 'memory_size()') }
+      0x40 => { .work(.i32, 'memory_grow(' ++ .pop().text ++ ')') }
+      0x41 => { .push(.i32, num(.a & 0xffffffff) ++ 'u', []) }
+      0x42 => { .push(.i64, word(.a), []) }
+      0x43 => { .push(.f32, 'f32_reinterpret_i32(' ++ a ++ 'u)', []) }
+      0x44 => { .push(.f64, 'f64_reinterpret_i64(' ++ word(.a) ++ ')', []) }
+      0xd0 => { .push(.ref(.a, true), '(R)0', []) }
+      0xd1 => {
+        let v = .pop()
+        .push(.i32, '((u32)!' ++ v.text ++ ')', v.locals)
+      }
+      0xd2 => {
+        .push(.ref(.module.funcs[.a], false), '(R)' ++
+          functionName(.module, .a), [])
+      }
+      0xd3 => {
+        let y = .pop()
+        let x = .pop()
+        .push(.i32, '((u32)(' ++ x.text ++ ' == ' ++ y.text ++ '))',
+          x.locals ++ y.locals)
+      }
+      0xd4 => {
+        let v = .popName()
+        if let .ref(t, true) = v.kind {
+          .line('notNull(' ++ v.text ++ ');')
+          .stack.push(Value(
+            kind: .ref(t, false),
+            text: v.text,
+            locals: v.locals,
+          ))
+        } else {
+          .stack.push(v)
+        }
+      }
+      0xd6 => {
+        let to = .target(.a)
+        let v = .popName()
+        .line('if (' ++ v.text ++ ') {')
+        .go(to, .some(v))
+        .line('}')
+      }
+      _ => { stop('the instruction ' ++ hex(code)) }
+    }
+    true
+  }
+}
+
+// 64 bits as C writes them.
+let word(n:I64):Bytes {
+  if n >= 0 && n < 1000000 { num(n) ++ 'ull' } else { hex64(n) ++ 'ull' }
+}
+
+let hex64(n:I64):Bytes {
+  if n >= 0 { return hex(n) }
+  // The highest four bits, and then the rest with all its zeros.
+  let digits = '0123456789abcdef'
+  var out = '0x'
+  for i in 0 ..< 16 {
+    let d = n >> (60 - 4 * i) & 15
+    out ++= digits.sliced(d, d + 1)
+  }
+  out
+}
+
+let paramsOf(shape:Shape):[Kind] {
+  match shape {
+    .function(params, _) => params,
+    _ => refuse('a call of what is no function'),
+  }
+}
+
+let resultOf(shape:Shape):Kind? {
+  match shape {
+    .function(_, results) => {
+      if results.count > 1 { stop('a function of several results') }
+      if results.count == 0 { nil } else { .some(results[0]) }
+    }
+    _ => refuse('a call of what is no function'),
+  }
+}
+
+let functionName(m:Module, f:I64):Bytes {
+  if f >= m.imports.count { return 'fn' ++ num(f) }
+  let from = m.imports[f]
+  if from.module != 'wasi_snapshot_preview1' {
+    stop('it imports ' ++ from.module ++ '.' ++ from.name ++
+      ', which is for a JavaScript engine: was it built with `--js`?')
+  }
+  'wasi_' ++ from.name
+}
+
+let isFunction(m:Module, kind:Kind):Bool {
+  if let .ref(t, _) = kind {
+    if t == outside { return false }
+    if let .function(_, _) = m.types[t].shape { return true }
+  }
+  false
+}
+
+// Whether the collector is to follow what is of this type.
+let isObject(m:Module, kind:Kind):Bool {
+  if let .ref(_, _) = kind { !isFunction(m, kind) } else { false }
+}
+
+// What C calls a function of this shape: its result, `name`, and its
+// parameters, called `l0`, `l1` and so on if `named` says so.
+let declared(shape:Shape, name:Bytes, named:Bool, before:Bytes = ''):Bytes {
+  let result = if let kind = resultOf(shape) { cType(kind) } else { 'void' }
+  let params = paramsOf(shape)
+  var texts:[Bytes] = []
+  for i in 0 ..< params.count {
+    let kind = cType(params[i])
+    texts.push(if named { before ++ kind ++ ' l' ++ num(i) } else { kind })
+  }
+  if texts.count == 0 { texts.push('void') }
+  result ++ ' ' ++ name ++ '(' ++ texts.joined(separator: ', ') ++ ')'
+}
+
+// The types: a struct for each kind of object, and what the collector knows of
+// each.
+let types(m:Module):Bytes {
+  var out = ''
+  var layouts = 'static const Layout layouts[] = {\n'
+  for i in 0 ..< m.types.count {
+    let n = num(i)
+    let parent = num(m.types[i].parent)
+    match m.types[i].shape {
+      .function(_, _) => {
+        out ++= 'typedef ' ++ declared(m.types[i].shape, '(*F' ++ n ++ ')',
+          false) ++ ';\n'
+        layouts ++= '  {FUNCTION, ' ++ parent ++ ', 0, 0},\n'
+      }
+      .object(fields) => {
+        var refs:[Bytes] = []
+        out ++= 'typedef struct {\n  u32 type, count;\n'
+        for k in 0 ..< fields.count {
+          out ++= '  ' ++ cType(fields[k]) ++ ' a' ++ num(k) ++ ';\n'
+          if isObject(m, fields[k]) {
+            refs.push('offsetof(T' ++ n ++ ', a' ++ num(k) ++ ')')
+          }
+        }
+        out ++= '} T' ++ n ++ ';\n'
+        if refs.count > 0 {
+          out ++= 'static const u16 refs' ++ n ++ '[] = {' ++
+            refs.joined(separator: ', ') ++ '};\n'
+        }
+        layouts ++= '  {OBJECT, ' ++ parent ++ ', ' ++ num(refs.count) ++
+          ', ' ++ if refs.count > 0 { 'refs' ++ n } else { '0' } ++ '},\n'
+      }
+      .array(kind) => {
+        out ++= 'typedef ' ++ cType(kind) ++ ' E' ++ n ++ ';\n'
+        let refs = if isObject(m, kind) { 'ARRAY_OF_REFS' } else { 'ARRAY' }
+        layouts ++= '  {' ++ refs ++ ', ' ++ parent ++ ', 0, 0},\n'
+      }
+    }
+  }
+  out ++ layouts ++ '};\n'
+}
+
+// Bytes as a string of C's, in several lines.
+let quoted(m:Module, span:Span):Bytes {
+  let digits = '01234567'
+  var out = '"'
+  var width = 0
+  for i in span.start ..< span.end {
+    let c = I64(m.src[i])
+    if c >= 32 && c < 127 && c != 34 && c != 92 && c != 63 {
+      out.push(m.src[i])
+      width += 1
+    } else {
+      out.push('\\')
+      out.push(digits[c >> 6])
+      out.push(digits[c >> 3 & 7])
+      out.push(digits[c & 7])
+      width += 4
+    }
+    if width >= 72 {
+      out ++= '"\n  "'
+      width = 0
+    }
+  }
+  out ++ '"'
+}
+
+// The function `f` of those with code.
+let function(m:Module, f:I64):Bytes {
+  let shape = m.types[m.funcs[m.imports.count + f]].shape
+  let params = paramsOf(shape)
+  var body = Body(
+    module: m,
+    code: Reader(src: m.src, at: m.codes[f].start),
+    locals: params,
+  )
+  for _ in 0 ..< body.code.u() {
+    let n = body.code.u()
+    let kind = body.code.kind()
+    for _ in 0 ..< n { body.locals.push(kind) }
+  }
+  let last = body.run(resultOf(shape))
+  if let v = last { body.line('return ' ++ v.text ++ ';') }
+  if body.code.at != m.codes[f].end { stop('a function of another size') }
+  // Those of a function with a `try_table` are to be what they were when what
+  // is inside was left by a jump.
+  let before = if body.attempts { 'volatile ' } else { '' }
+  let name = functionName(m, m.imports.count + f)
+  var out = 'static ' ++ declared(shape, name, true, before: before) ++ ' {\n'
+  for i in params.count ..< body.locals.count {
+    let kind = body.locals[i]
+    let zero = if let .v128 = kind { '{0}' } else { '0' }
+    out ++= before ++ cType(kind) ++ ' l' ++ num(i) ++ ' = ' ++ zero ++ ';\n'
+  }
+  out ++ body.out ++ '}\n'
+}
+
+// The value of a global, set as the program starts.
+let global(m:Module, i:I64):Bytes {
+  let g = m.globals[i]
+  var body = Body(module: m, code: Reader(src: m.src, at: g.value.start))
+  if let v = body.run(.some(g.kind)) {
+    body.line('g' ++ num(i) ++ ' = ' ++ v.text ++ ';')
+  }
+  '{\n' ++ body.out ++ '}\n'
+}
+
+export let translate(m:Module):Bytes {
+  var out = '#include <stddef.h>\n#include "before.h"\n'
+  out ++= types(m)
+  var roots:[Bytes] = []
+  for i in 0 ..< m.globals.count {
+    let kind = m.globals[i].kind
+    out ++= 'static ' ++ cType(kind) ++ ' g' ++ num(i) ++ ';\n'
+    if isObject(m, kind) { roots.push('&g' ++ num(i)) }
+  }
+  out ++= 'enum { ROOTS = ' ++ num(roots.count) ++ ' };\n'
+  if roots.count == 0 { roots.push('0') }
+  out ++= 'static R *const roots[] = {\n  ' ++
+    roots.joined(separator: ',\n  ') ++ ',\n};\n'
+  for i in 0 ..< m.datas.count {
+    out ++= 'static const char d' ++ num(i) ++ '[] = ' ++
+      quoted(m, m.datas[i]) ++ ';\n'
+  }
+  out ++= '#define MEMORY_FIRST ' ++ num(m.pages) ++ 'u\n#define MEMORY_MOST ' ++
+    num(m.maxPages) ++ 'u\n#include "after.h"\n'
+  for f in m.imports.count ..< m.funcs.count {
+    out ++= 'static ' ++ declared(m.types[m.funcs[f]].shape, 'fn' ++ num(f),
+      false) ++ ';\n'
+  }
+  for f in 0 ..< m.codes.count { out ++= function(m, f) }
+  out ++= 'static void globals(void) {\n'
+  for i in 0 ..< m.globals.count { out ++= global(m, i) }
+  out ++= '}\nint main(int argc, char **argv) {\n' ++
+    'start(argc, argv, __builtin_frame_address(0));\nglobals();\n'
+  if let f = m.starting { out ++= functionName(m, f) ++ '();\n' }
+  if let f = m.exports['_start'] {
+    out ++= functionName(m, f) ++ '();\n'
+  } else {
+    stop('it has no `_start`: was it built with `--lib`?')
+  }
+  out ++ 'return 0;\n}\n'
+}

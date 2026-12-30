@@ -1,0 +1,343 @@
+// Reads a wasm module into its parts.
+//
+// What it knows of the format is what tsugi's assembler writes, and no more:
+// functions are the only imports, data is copied from when asked, a block has
+// one result or none. Anything else is an error that says what it met.
+
+// The type of a value, or of what a field or an element holds, which may be
+// narrower. `.ref(t, null)` refers to what is of the type numbered `t`, and
+// may be null if `null` says so. In place of a type's number there may be
+// `outside`, which is any object at all: what an `Any` holds.
+export union Kind {
+  .i32,
+  .i64,
+  .f32,
+  .f64,
+  .v128,
+  .i8,
+  .i16,
+  .ref(I64, Bool),
+}
+
+export let outside = -17
+
+export union Shape {
+  .function([Kind], [Kind]),
+  .object([Kind]),
+  .array(Kind),
+}
+
+// A type, the number of the one it is a kind of, or -1, and whether nothing
+// else is a kind of it.
+export struct Type { .shape:Shape, .parent:I64 = -1, .final:Bool = true }
+
+// A function of the host's: `module.name`, and the number of its type.
+export struct Import { .module:Bytes, .name:Bytes, .type:I64 }
+
+// Where in the file some code is: from `start`, to before `end`.
+export struct Span { .start:I64, .end:I64 }
+
+export struct Global { .kind:Kind, .value:Span }
+
+export struct Module {
+  .src:Bytes,
+  .types:[Type] = [],
+  .imports:[Import] = [],
+  // The number of the type of each function, those imported first.
+  .funcs:[I64] = [],
+  // The code of each that is not imported.
+  .codes:[Span] = [],
+  // The pages of the memory, to begin with and at most.
+  .pages:I64 = 0,
+  .maxPages:I64 = 65536,
+  // The number of the type of each kind of exception.
+  .tags:[I64] = [],
+  .globals:[Global] = [],
+  .exports:[Bytes:I64] = [:],
+  .starting:I64? = nil,
+  .datas:[Span] = [],
+}
+
+// Ends the program: the module is not one of tsugi's.
+export let stop(what:Bytes) {
+  eprint('tsugi-native: not a module of tsugi\'s: ' ++ what ++ '\n')
+  exit(1)
+}
+
+// The same, where a value is due.
+export let refuse<T>(what:Bytes):T {
+  stop(what)
+  exit(1)
+}
+
+export let num(n:I64):Bytes { n.toText().bytes }
+
+export let hex(n:I64):Bytes {
+  let digits = '0123456789abcdef'
+  var out = ''
+  var rest = n
+  while true {
+    out = digits.sliced(rest & 15, (rest & 15) + 1) ++ out
+    rest = rest >> 4
+    if rest == 0 { return '0x' ++ out }
+  }
+}
+
+// A place in the file, and what is read from there on.
+export struct Reader { .src:Bytes, .at:I64 = 0 }
+
+extend Reader {
+  export var .byte():I64 {
+    if .at >= .src.count { stop('it ends early') }
+    let b = I64(.src[.at])
+    .at += 1
+    b
+  }
+
+  // A number in LEB128, without a sign.
+  export var .u():I64 {
+    let first = .byte()
+    if first < 0x80 { return first }
+    var n = first & 0x7f
+    var shift = 7
+    while true {
+      let b = .byte()
+      n = n | (b & 0x7f) << shift
+      shift += 7
+      if b < 0x80 { return n }
+      if shift > 63 { stop('a number is too long') }
+    }
+  }
+
+  // And with one.
+  export var .s():I64 {
+    var n = 0
+    var shift = 0
+    while true {
+      let b = .byte()
+      n = n | (b & 0x7f) << shift
+      shift += 7
+      if b < 0x80 {
+        if shift < 64 && b & 0x40 != 0 { n = n | -1 << shift }
+        return n
+      }
+      if shift > 63 { stop('a number is too long') }
+    }
+  }
+
+  // `n` bytes as a number, the lowest first.
+  export var .fixed(n:I64):I64 {
+    var bits = 0
+    for i in 0 ..< n { bits = bits | .byte() &<< (8 * i) }
+    bits
+  }
+
+  // Text with its length before it.
+  export var .name():Bytes {
+    let n = .u()
+    let start = .at
+    .at += n
+    if .at > .src.count { stop('it ends early') }
+    .src.sliced(start, .at)
+  }
+
+  // The number of the type that a reference is to.
+  export var .heap():I64 {
+    let t = .s()
+    if t < 0 && t != outside {
+      stop('a reference to what is no type of its own, ' ++ num(t) ++
+        ': was it built with `--js`?')
+    }
+    t
+  }
+
+  // The type of a value, whose first byte was `b`.
+  export var .kindOf(b:I64):Kind {
+    match b {
+      0x7f => .i32,
+      0x7e => .i64,
+      0x7d => .f32,
+      0x7c => .f64,
+      0x7b => .v128,
+      0x78 => .i8,
+      0x77 => .i16,
+      0x64 => .ref(.heap(), false),
+      0x63 => .ref(.heap(), true),
+      0x6f => .ref(outside, true),
+      _ => refuse('a type ' ++ hex(b) ++ ': was it built with `--js`?'),
+    }
+  }
+
+  export var .kind():Kind { .kindOf(.byte()) }
+
+  var .kinds():[Kind] {
+    var out:[Kind] = []
+    for _ in 0 ..< .u() { out.push(.kind()) }
+    out
+  }
+
+  // The type of a field or an element, and whether it can be changed, which
+  // nothing here needs to know.
+  var .field():Kind {
+    let kind = .kind()
+    .byte()
+    kind
+  }
+
+  var .type():Type {
+    var word = .byte()
+    var final = true
+    var parent = -1
+    if word == 0x50 || word == 0x4f {
+      final = word == 0x4f
+      let n = .u()
+      if n > 1 { stop('a type of two parents') }
+      if n == 1 { parent = .u() }
+      word = .byte()
+    }
+    let shape:Shape = match word {
+      0x60 => {
+        let params = .kinds()
+        .function(params, .kinds())
+      }
+      0x5f => {
+        var fields:[Kind] = []
+        for _ in 0 ..< .u() { fields.push(.field()) }
+        .object(fields)
+      }
+      0x5e => .array(.field()),
+      _ => refuse('a kind of type ' ++ hex(word)),
+    }
+    Type(shape: shape, parent: parent, final: final)
+  }
+
+  // A constant expression, which is read where its value is wanted.
+  var .constant():Span {
+    let start = .at
+    while true {
+      let code = .byte()
+      match code {
+        0x0b => { return Span(start, .at) }
+        0x41 | 0x42 | 0xd0 => { .s(); }
+        0x43 => { .at += 4 }
+        0x44 => { .at += 8 }
+        0xd2 | 0x23 => { .u(); }
+        0xd4 => {}
+        0xfb => {
+          let which = .u()
+          .u()
+          if which == 8 {
+            .u()
+          } else if which > 1 && which != 6 && which != 7 {
+            stop('a constant with ' ++ hex(0xfb00 + which))
+          }
+        }
+        0xfd => {
+          if .u() != 12 { stop('a constant with a vector') }
+          .at += 16
+        }
+        _ => { stop('a constant with ' ++ hex(code)) }
+      }
+    }
+  }
+}
+
+extend Module {
+  // The sections, each its number, its size and what is in it.
+  var .section(id:I64, var r:Reader, end:I64) {
+    match id {
+      // Names and the like, which say nothing of what the module does.
+      0 => { r.at = end }
+      1 => {
+        for _ in 0 ..< r.u() {
+          // Types that may mention one another are together in one entry.
+          if I64(r.src[r.at]) == 0x4e {
+            r.at += 1
+            for _ in 0 ..< r.u() { .types.push(r.type()) }
+          } else {
+            .types.push(r.type())
+          }
+        }
+      }
+      2 => {
+        for _ in 0 ..< r.u() {
+          let module = r.name()
+          let name = r.name()
+          if r.byte() != 0 {
+            stop('it imports ' ++ module ++ '.' ++ name ++
+              ', which is no function')
+          }
+          let index = r.u()
+          .imports.push(Import(module: module, name: name, type: index))
+          .funcs.push(index)
+        }
+      }
+      3 => { for _ in 0 ..< r.u() { .funcs.push(r.u()) } }
+      5 => {
+        if r.u() != 1 { stop('it has more than one memory') }
+        let flags = r.byte()
+        if flags > 1 { stop('a memory of 64 bits, or a shared one') }
+        .pages = r.u()
+        if flags == 1 { .maxPages = r.u() }
+      }
+      6 => {
+        for _ in 0 ..< r.u() {
+          let kind = r.field()
+          .globals.push(Global(kind: kind, value: r.constant()))
+        }
+      }
+      7 => {
+        for _ in 0 ..< r.u() {
+          let name = r.name()
+          let what = r.byte()
+          let index = r.u()
+          if what == 0 { .exports[name] = index }
+        }
+      }
+      8 => { .starting = .some(r.u()) }
+      // Which functions are referred to, and how many pieces of data there
+      // are: both are plain from the rest.
+      9 | 12 => { r.at = end }
+      10 => {
+        for _ in 0 ..< r.u() {
+          let size = r.u()
+          .codes.push(Span(r.at, r.at + size))
+          r.at += size
+        }
+      }
+      11 => {
+        for _ in 0 ..< r.u() {
+          if r.byte() != 1 { stop('data that is in the memory at once') }
+          let size = r.u()
+          .datas.push(Span(r.at, r.at + size))
+          r.at += size
+        }
+      }
+      13 => {
+        for _ in 0 ..< r.u() {
+          r.byte()
+          .tags.push(r.u())
+        }
+      }
+      _ => { stop('a section ' ++ num(id)) }
+    }
+  }
+}
+
+export let read(src:Bytes):Module {
+  if !src.startsWith('\0asm\x01\0\0\0') { stop('it is no wasm at all') }
+  var module = Module(src: src)
+  var r = Reader(src: src, at: 8)
+  while r.at < src.count {
+    let id = r.byte()
+    let size = r.u()
+    let end = r.at + size
+    if end > src.count { stop('it ends early') }
+    module.section(id, var r, end)
+    if r.at != end { stop('section ' ++ num(id) ++ ' has another size') }
+  }
+  if module.codes.count + module.imports.count != module.funcs.count {
+    stop('a function without code')
+  }
+  module
+}

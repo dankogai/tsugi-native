@@ -1,0 +1,54 @@
+#!/bin/sh
+# Makes a native program of a .wasm that tsugi made:
+#
+#   tsugi-native PROGRAM.wasm [OUT]
+#                       write the program to OUT, or to PROGRAM
+#   tsugi-native --c PROGRAM.c [OUT]
+#                       the same of what is in C already
+#
+# CC is the C compiler, GCC or clang, `cc` if it is not said, and CFLAGS are
+# options for it, -O2 if they are not said.
+set -eu
+
+self=$0
+while [ -L "$self" ]; do
+  to=$(readlink "$self")
+  case $to in /*) self=$to ;; *) self=$(dirname "$self")/$to ;; esac
+done
+root=$(cd "$(dirname "$self")/.." && pwd)
+
+usage() {
+  echo "usage: tsugi-native PROGRAM.wasm [OUT]" >&2
+  exit 2
+}
+
+# The options after CFLAGS are what the program's results rest on: no two
+# operations on floats are to be made one, and an object is read as whatever
+# type it is known to be. The first is not on by default in every compiler.
+compile() {
+  # shellcheck disable=SC2086
+  ${CC:-cc} ${CFLAGS:--O2} -std=gnu11 -w -ffp-contract=off \
+    -fno-strict-aliasing -I "$root/runtime" -o "$2" "$1" -lm
+}
+
+if [ "${1:-}" = --c ]; then
+  if [ $# -lt 2 ] || [ $# -gt 3 ]; then usage; fi
+  compile "$2" "${3:-${2%.c}}"
+  exit
+fi
+
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then usage; fi
+case $1 in
+*.wasm) ;;
+*) usage ;;
+esac
+if [ ! -x "$root/build/translate" ]; then
+  echo "tsugi-native: it is not built yet: run \`make\` in $root" >&2
+  exit 1
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"$root/build/translate" "$1" "$work/program.c"
+compile "$work/program.c" "${2:-${1%.wasm}}"

@@ -1,0 +1,31 @@
+// Translates a wasm module that tsugi made to C:
+//
+//   translate IN.wasm OUT.c
+//
+// bin/tsugi-native runs this and then the C compiler.
+
+use translate
+use wasm
+
+let main() {
+  let argv = args()
+  if argv.count != 2 {
+    eprint('usage: translate IN.wasm OUT.c\n')
+    exit(2)
+  }
+  match readFile(argv[0]) {
+    .ok(src) => {
+      let out = translate.translate(wasm.read(src))
+      if let .err(why) = writeFile(argv[1], out) {
+        eprint('tsugi-native: cannot write ' ++ argv[1].escaped() ++ ': ' ++
+          why.toText().bytes ++ '\n')
+        exit(1)
+      }
+    }
+    .err(why) => {
+      eprint('tsugi-native: cannot read ' ++ argv[0].escaped() ++ ': ' ++
+        why.toText().bytes ++ '\n')
+      exit(1)
+    }
+  }
+}

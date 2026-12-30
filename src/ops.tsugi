@@ -1,0 +1,198 @@
+// The instructions that work on numbers and vectors, and those that go between
+// them and the memory: the ones that tsugi's assembler knows. Each is a
+// function or a macro of the same name in runtime/, `i64.add` as `i64_add`.
+//
+// The rest, those of control, variables and objects, are in translate.tsugi.
+
+use { Kind } from './wasm.tsugi'
+
+// What an instruction takes and gives. `effect` says that when it is done
+// matters: it can trap, or reads what another changes.
+export struct Op {
+  .name:Bytes,
+  .takes:[Kind],
+  .gives:Kind,
+  .effect:Bool = false,
+}
+
+// The codes 0xfc00 and up are of those after the byte 0xfc, and 0xfd00 and up
+// of those after 0xfd.
+export let table:[I64:Op] = made()
+
+let run(
+  var ops:[I64:Op],
+  first:I64,
+  prefix:Bytes,
+  names:[Bytes],
+  takes:[Kind],
+  gives:Kind,
+) {
+  for i in 0 ..< names.count {
+    ops[first + i] = Op(name: prefix ++ names[i], takes: takes, gives: gives)
+  }
+}
+
+let made():[I64:Op] {
+  var ops:[I64:Op] = [:]
+  let i32:Kind = .i32
+  let i64:Kind = .i64
+  let f32:Kind = .f32
+  let f64:Kind = .f64
+  let v128:Kind = .v128
+
+  let loads:[(Bytes, Kind)] = [
+    ('i32_load', i32), ('i64_load', i64), ('f32_load', f32), ('f64_load', f64),
+    ('i32_load8_s', i32), ('i32_load8_u', i32), ('i32_load16_s', i32),
+    ('i32_load16_u', i32), ('i64_load8_s', i64), ('i64_load8_u', i64),
+    ('i64_load16_s', i64), ('i64_load16_u', i64), ('i64_load32_s', i64),
+    ('i64_load32_u', i64),
+  ]
+  for i in 0 ..< loads.count {
+    let (name, kind) = loads[i]
+    ops[0x28 + i] = Op(name: name, takes: [i32], gives: kind, effect: true)
+  }
+
+  let whole = [
+    'eq', 'ne', 'lt_s', 'lt_u', 'gt_s', 'gt_u', 'le_s', 'le_u', 'ge_s', 'ge_u',
+  ]
+  run(var ops, 0x45, 'i32_', ['eqz'], [i32], i32)
+  run(var ops, 0x46, 'i32_', whole, [i32, i32], i32)
+  run(var ops, 0x50, 'i64_', ['eqz'], [i64], i32)
+  run(var ops, 0x51, 'i64_', whole, [i64, i64], i32)
+  let order = ['eq', 'ne', 'lt', 'gt', 'le', 'ge']
+  run(var ops, 0x5b, 'f32_', order, [f32, f32], i32)
+  run(var ops, 0x61, 'f64_', order, [f64, f64], i32)
+
+  let count = ['clz', 'ctz', 'popcnt']
+  let work = [
+    'add', 'sub', 'mul', 'div_s', 'div_u', 'rem_s', 'rem_u', 'and', 'or', 'xor',
+    'shl', 'shr_s', 'shr_u', 'rotl', 'rotr',
+  ]
+  run(var ops, 0x67, 'i32_', count, [i32], i32)
+  run(var ops, 0x6a, 'i32_', work, [i32, i32], i32)
+  run(var ops, 0x79, 'i64_', count, [i64], i64)
+  run(var ops, 0x7c, 'i64_', work, [i64, i64], i64)
+
+  let one = ['abs', 'neg', 'ceil', 'floor', 'trunc', 'nearest', 'sqrt']
+  let two = ['add', 'sub', 'mul', 'div', 'min', 'max', 'copysign']
+  run(var ops, 0x8b, 'f32_', one, [f32], f32)
+  run(var ops, 0x92, 'f32_', two, [f32, f32], f32)
+  run(var ops, 0x99, 'f64_', one, [f64], f64)
+  run(var ops, 0xa0, 'f64_', two, [f64, f64], f64)
+
+  let between:[(Bytes, Kind, Kind)] = [
+    ('i32_wrap_i64', i64, i32),
+    ('i32_trunc_f32_s', f32, i32),
+    ('i32_trunc_f32_u', f32, i32),
+    ('i32_trunc_f64_s', f64, i32),
+    ('i32_trunc_f64_u', f64, i32),
+    ('i64_extend_i32_s', i32, i64),
+    ('i64_extend_i32_u', i32, i64),
+    ('i64_trunc_f32_s', f32, i64),
+    ('i64_trunc_f32_u', f32, i64),
+    ('i64_trunc_f64_s', f64, i64),
+    ('i64_trunc_f64_u', f64, i64),
+    ('f32_convert_i32_s', i32, f32),
+    ('f32_convert_i32_u', i32, f32),
+    ('f32_convert_i64_s', i64, f32),
+    ('f32_convert_i64_u', i64, f32),
+    ('f32_demote_f64', f64, f32),
+    ('f64_convert_i32_s', i32, f64),
+    ('f64_convert_i32_u', i32, f64),
+    ('f64_convert_i64_s', i64, f64),
+    ('f64_convert_i64_u', i64, f64),
+    ('f64_promote_f32', f32, f64),
+    ('i32_reinterpret_f32', f32, i32),
+    ('i64_reinterpret_f64', f64, i64),
+    ('f32_reinterpret_i32', i32, f32),
+    ('f64_reinterpret_i64', i64, f64),
+  ]
+  for i in 0 ..< between.count {
+    let (name, from, to) = between[i]
+    ops[0xa7 + i] = Op(
+      name: name,
+      takes: [from],
+      gives: to,
+      effect: name.includes('_trunc_'),
+    )
+  }
+  for base in [0x6d, 0x7f] {
+    for i in 0 ..< 4 { ops[base + i]!.effect = true }
+  }
+
+  ops[0xfd00] = Op(name: 'v128_load', takes: [i32], gives: v128, effect: true)
+  run(var ops, 0xfd4d, 'v128_', ['not'], [v128], v128)
+  run(var ops, 0xfd4e, 'v128_', ['and', 'andnot', 'or', 'xor'], [v128, v128],
+    v128)
+  let shapes = ['i8x16_', 'i16x8_', 'i32x4_', 'i64x2_', 'f32x4_', 'f64x2_']
+  let lanes:[Kind] = [i32, i32, i32, i64, f32, f64]
+  for i in 0 ..< 6 {
+    run(var ops, 0xfd0f + i, shapes[i], ['splat'], [lanes[i]], v128)
+  }
+  let equal = [0xfd23, 0xfd2d, 0xfd37, 0xfdd6]
+  for i in 0 ..< 4 {
+    let base = 0xfd60 + 0x20 * i
+    run(var ops, equal[i], shapes[i], ['eq'], [v128, v128], v128)
+    run(var ops, base + 0x01, shapes[i], ['neg'], [v128], v128)
+    run(var ops, base + 0x03, shapes[i], ['all_true'], [v128], i32)
+    run(var ops, base + 0x0b, shapes[i], ['shl', 'shr_s'], [v128, i32], v128)
+    run(var ops, base + 0x0e, shapes[i], ['add'], [v128, v128], v128)
+    run(var ops, base + 0x11, shapes[i], ['sub'], [v128, v128], v128)
+    if i > 0 {
+      run(var ops, base + 0x15, shapes[i], ['mul'], [v128, v128], v128)
+    }
+  }
+  for i in 0 ..< 2 {
+    let base = 0xfde0 + 0x0c * i
+    let equal = 0xfd41 + 6 * i
+    run(var ops, equal, shapes[4 + i], ['eq', 'ne'], [v128, v128], v128)
+    run(var ops, base + 0x01, shapes[4 + i], ['neg'], [v128], v128)
+    run(var ops, base + 0x04, shapes[4 + i], ['add', 'sub', 'mul', 'div'],
+      [v128, v128], v128)
+  }
+  let mixed = [
+    (0xfd65, 'i8x16_narrow_i16x8_s'), (0xfd85, 'i16x8_narrow_i32x4_s'),
+    (0xfd9c, 'i16x8_extmul_low_i8x16_s'), (0xfd9d, 'i16x8_extmul_high_i8x16_s'),
+    (0xfdbc, 'i32x4_extmul_low_i16x8_s'), (0xfdbd, 'i32x4_extmul_high_i16x8_s'),
+    (0xfddc, 'i64x2_extmul_low_i32x4_s'), (0xfddd, 'i64x2_extmul_high_i32x4_s'),
+  ]
+  for (code, name) in mixed {
+    run(var ops, code, '', [name], [v128, v128], v128)
+  }
+  run(var ops, 0xfdc7, 'i64x2_', ['extend_low_i32x4_s', 'extend_high_i32x4_s'],
+    [v128], v128)
+  ops
+}
+
+export let stores:[I64:Bytes] = [
+  0x36: 'i32_store',
+  0x37: 'i64_store',
+  0x38: 'f32_store',
+  0x39: 'f64_store',
+  0x3a: 'i32_store8',
+  0x3b: 'i32_store16',
+  0x3c: 'i64_store8',
+  0x3d: 'i64_store16',
+  0x3e: 'i64_store32',
+  0xfd0b: 'v128_store',
+]
+
+// Those that read or set one lane of a vector, whose number follows the code,
+// and the type of the lane.
+export let extracts:[I64:(Bytes, Kind)] = [
+  0xfd15: ('i8x16_extract_lane_s', .i32),
+  0xfd18: ('i16x8_extract_lane_s', .i32),
+  0xfd1b: ('i32x4_extract_lane', .i32),
+  0xfd1d: ('i64x2_extract_lane', .i64),
+  0xfd1f: ('f32x4_extract_lane', .f32),
+  0xfd21: ('f64x2_extract_lane', .f64),
+]
+
+export let replaces:[I64:Bytes] = [
+  0xfd17: 'i8x16_replace_lane',
+  0xfd1a: 'i16x8_replace_lane',
+  0xfd1c: 'i32x4_replace_lane',
+  0xfd1e: 'i64x2_replace_lane',
+  0xfd20: 'f32x4_replace_lane',
+  0xfd22: 'f64x2_replace_lane',
+]
