@@ -19,10 +19,11 @@ needs nothing. `CC` and `CFLAGS` choose another compiler and other options:
 
 It runs on Linux, on x86-64 and arm64, and on macOS on an Apple chip, by GCC and
 by clang. `make test` runs tsugi's golden tests and examples as native programs,
-566 of them in tsugi 0.7.13, each twice, the second time with a collection after
-every 128 KiB, or as much as was kept if that is more, and all of them print
-what they should. Those for JavaScript are not among them, nor are `trap` and
-`world_url`, which want more than to be run and compared.
+566 of them in tsugi 0.7.13, and all of them print what they should. Each runs
+twice, the second time with a collection after every 128 KiB, or as much as was
+kept if that is more, and with all that is taken back wiped. Those for
+JavaScript are not among them, nor are `trap` and `world_url`, which want more
+than to be run and compared.
 [A workflow](.github/workflows/linux.yml) does that on Linux for each push, with
 tsugi 0.7.12, and has tsugi's compiler, made native, build itself.
 
@@ -60,7 +61,8 @@ tsugi's own compiler, 4.5 MB of wasm, is 14 MB of C, and takes `clang -O2` some
 ## The collector
 
 It marks and sweeps, and moves nothing. The stack and the registers it reads as
-they are: whatever could be the address of an object keeps that.
+they are: whatever could be the address of an object, or of a place in one, or
+of where an array ends, keeps that.
 
 It collects when a program has made six times as much as it kept the last time,
 but no less than 32 MB, and no more than 1 GB unless it kept more than that. So
@@ -68,6 +70,8 @@ a program that keeps little takes some 40 MB, and one that keeps much takes a
 few times what it keeps: the compiler takes 1.6 GB. With `TSUGI_GC_STEP` in the
 environment it collects each time that so many bytes were made, or as many as it
 kept if that is more: `TSUGI_GC_STEP=16777216` takes less memory, and more time.
+To look for a mistake of the collector's, `TSUGI_GC_CHECK=50` has it collect at
+every 50th object made as well, and wipe all that it takes back.
 
 ## Where things are
 
@@ -83,12 +87,12 @@ kept if that is more: `TSUGI_GC_STEP=16777216` takes less memory, and more time.
 | `runtime/start.h`     | how a program starts, and what stops one              |
 | `bin/tsugi-native`    | the command: translates, and calls the C compiler     |
 | `tests/golden.sh`     | tsugi's golden tests, as native programs: `make test` |
+| `tests/collector.c`   | what the collector must keep, which that runs too     |
 
 ## What is left
 
 - A Mac with an Intel chip, which nobody has tried.
-- Giving back to the system what small objects took, and objects that the C
-  compiler refers to only by an address past their end.
+- Giving back to the system what small objects took.
 - The C in several files, compiled side by side.
 
 The plan is under "Native programs" in tsugi's

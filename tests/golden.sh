@@ -2,7 +2,8 @@
 # Runs tsugi's golden tests as native programs: each NAME.tsugi there that is
 # to run must print NAME.out, and NAME.stderr if there is one, and end with
 # NAME.status or 0. Its examples are tested with them. Each runs twice, the
-# second time with a collection after every 128 KiB that it makes.
+# second time with a collection after every 128 KiB that it makes, and all that
+# is taken back wiped, so that none of it can be in use unnoticed.
 #
 #   sh tests/golden.sh [NAME...]
 #
@@ -49,8 +50,8 @@ if [ "${1:-}" = --one ]; then
   if [ "$name" = sys ]; then "$TSUGI" run "$source" <"$input" >sys.out; fi
   for step in 0 131072; do
     status=0
-    TSUGI_GC_STEP=$step "$mine.program" "$@" <"$input" >"$mine.out" \
-      2>"$mine.err" || status=$?
+    TSUGI_GC_STEP=$step TSUGI_GC_CHECK=${step}000000 "$mine.program" "$@" \
+      <"$input" >"$mine.out" 2>"$mine.err" || status=$?
     if ! cmp -s "$mine.out" "$name.out" || ! cmp -s "$mine.err" "$errors" ||
       [ "$status" -ne "$want" ]; then
       {

@@ -2,7 +2,8 @@
 # once, to translate itself. From then on it is a native program.
 #
 #   make              build/translate, which bin/tsugi-native runs
-#   make test         tsugi's golden tests, as native programs
+#   make test         the collector's own test, and tsugi's golden tests as
+#                     native programs
 #
 # TSUGI is the command of a checkout of tsugi.
 
@@ -21,6 +22,8 @@ build/translate: build/translate.c $(wildcard runtime/*.h) bin/tsugi-native
 	bin/tsugi-native --c build/translate.c $@
 
 test: build/translate
+	bin/tsugi-native --c tests/collector.c build/collector
+	build/collector
 	TSUGI=$(TSUGI) sh tests/golden.sh
 
 clean:

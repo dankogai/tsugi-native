@@ -49,6 +49,9 @@ static struct {
   u64 made;        // bytes, since the last collection
   u64 step;        // how many to make before the next
   u64 said;        // the same, if the environment says it, or 0
+  u64 check;       // TSUGI_GC_CHECK of the environment, or 0: to collect at
+                   // each so-manieth object made, and wipe all that is free
+  u64 checked;     // how many were made since
   u64 kept;        // how many the last one kept
   u64 collections;
   u8 *stackStart;
@@ -101,6 +104,8 @@ static void heapStart(void *stackStart) {
   char *said = getenv("TSUGI_GC_STEP");
   heap.said = said ? strtoull(said, 0, 10) : 0;
   heap.step = nextStep();
+  char *check = getenv("TSUGI_GC_CHECK");
+  heap.check = check ? strtoull(check, 0, 10) : 0;
   for (u32 i = 1; i <= 32; i++) classes[i].size = i * 16;
   for (u32 i = 33; i < CLASSES; i++) classes[i].size = 1024u << (i - 33);
   for (u32 i = 0; i < CLASSES; i++) {
@@ -178,15 +183,63 @@ static void markPending(void) {
   }
 }
 
+// Marks the array that ends where `p` is, if one does. A loop over an array may
+// be made to count by the address of the next element, which is past the end
+// after the last one, and that may be all that is left of where the array is.
+// It is so for an array alone: what is in an object is at a place that is
+// known.
+//
+// Further off than that no address is taken for an array's. It would be of no
+// use: after a call, which is when something may have been taken back, each use
+// of an array begins with its count, and so with where the array itself is.
+static inline void markEnding(u8 *p) {
+  u64 from = (u64)(p - heap.start);
+  if ((from & 15) || !from || from > (u64)heap.end << PAGE_BITS) return;
+  u32 k = (u32)((from - 1) >> PAGE_BITS);
+  if (pages[k].state == LARGE_REST) k = pages[k].length;
+  u8 *object = heap.start + ((u64)k << PAGE_BITS);
+  if (pages[k].state == LARGE) {
+    if (from & (PAGE - 1)) return;
+  } else if (pages[k].state == CELLS) {
+    u32 size = classes[pages[k].class].size;
+    u32 at = (u32)((from - 1) & (PAGE - 1)) + 1;
+    if (at % size) return;
+    object += at - size;
+  } else {
+    return;
+  }
+  u32 type = HEAD(object)->type;
+  if (type && layouts[type - 1].kind >= ARRAY) mark(object);
+}
+
 // From here on up are the frames of all that was called, with the registers
 // that `collect` put in its own.
 APART __attribute__((no_sanitize("address"))) static void markStack(void) {
   u8 *from = (u8 *)((uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)7);
-  for (u8 *p = from; p < heap.stackStart; p += 8) mark(*(R *)p);
+  for (u8 *p = from; p < heap.stackStart; p += 8) {
+    mark(*(R *)p);
+    markEnding(*(R *)p);
+  }
   markPending();
 }
 
 static R raised;
+
+// To find what was taken back while it was in use: that is nonsense from now
+// on, and not only when something else is made there.
+static void wipe(void) {
+  for (u32 k = 0; k < heap.end; k++) {
+    u8 *page = heap.start + ((u64)k << PAGE_BITS);
+    if (pages[k].state == UNUSED) memset(page, 0xDB, PAGE);
+    if (pages[k].state != CELLS) continue;
+    u32 size = classes[pages[k].class].size;
+    for (u32 i = 0; i < PAGE / size; i++) {
+      if (pages[k].marks[i]) continue;
+      memset(page + (u64)i * size, 0xDB, size);
+      HEAD(page + (u64)i * size)->type = 0;
+    }
+  }
+}
 
 APART static void collect(void) {
   __builtin_unwind_init();
@@ -210,6 +263,7 @@ APART static void collect(void) {
             MADV_FREE);
     for (u32 i = 0; i < n; i++) pages[k + i].state = UNUSED;
   }
+  if (heap.check) wipe();
   for (u32 i = 0; i < CLASSES; i++) {
     classes[i].next = classes[i].end = 0;
     classes[i].sweep = 0;
@@ -239,9 +293,16 @@ static u32 takePages(u32 n) {
   return first;
 }
 
-// The next run of free cells of a class, whose first is given.
+static int mustCheck(void) {
+  if (!heap.check || ++heap.checked < heap.check) return 0;
+  heap.checked = 0;
+  return 1;
+}
+
+// The next run of free cells of a class, whose first is given. To check, a run
+// is of one, so that all that is made comes by here.
 APART static R refill(u32 c) {
-  if (heap.made >= heap.step) collect();
+  if (heap.made >= heap.step || mustCheck()) collect();
   u32 size = classes[c].size, all = PAGE / size;
   for (;;) {
     u32 k = classes[c].page;
@@ -251,7 +312,7 @@ APART static R refill(u32 c) {
       while (i < all && marks[i]) i++;
       if (i < all) {
         u32 j = i;
-        while (j < all && !marks[j]) j++;
+        while (j < all && !marks[j] && !(heap.check && j > i)) j++;
         classes[c].cell = j;
         u8 *run = heap.start + ((u64)k << PAGE_BITS) + (u64)i * size;
         u64 length = (u64)(j - i) * size;
@@ -273,6 +334,12 @@ APART static R refill(u32 c) {
       free(pages[s].marks);
       pages[s].marks = calloc(all, 1);
       if (!pages[s].marks) trap("out of memory");
+      // All its cells are the next run, and are cleared with that, but not to
+      // check: then whatever the page was used for is not to look like types.
+      u8 *page = heap.start + ((u64)s << PAGE_BITS);
+      for (u32 i = 0; heap.check && i < all; i++) {
+        HEAD(page + (u64)i * size)->type = 0;
+      }
       classes[c].sweep = heap.end;
     } else {
       classes[c].sweep = s + 1;
@@ -284,7 +351,7 @@ APART static R refill(u32 c) {
 }
 
 APART static R large(u64 size) {
-  if (heap.made + size > heap.step) collect();
+  if (heap.made + size > heap.step || mustCheck()) collect();
   u64 n = (size + PAGE - 1) >> PAGE_BITS;
   if (n > PAGES) trap("out of memory");
   u32 k = takePages((u32)n);
