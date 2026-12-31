@@ -180,9 +180,31 @@ MOVES(wasi_fd_pwrite, (u32 fd, u32 from, u32 n, u64 at, u32 moved),
 MOVES(wasi_fd_pread, (u32 fd, u32 from, u32 n, u64 at, u32 moved),
       pread(file, list[0].iov_base, count ? list[0].iov_len : 0, (off_t)at))
 
+// The directory that is being listed, and the entry of it that was read last,
+// or 0 at its end, which is its `at`th. A program lists one at a time; if it
+// goes back and forth between two, each is read from its start again.
+static struct {
+  int file;
+  DIR *open;
+  struct dirent *entry;
+  u64 at;
+} listed;
+
+static void listNone(void) {
+  if (listed.open) closedir(listed.open);
+  listed.open = 0;
+}
+
+static u32 listFailed(void) {
+  u32 why = failed();
+  listNone();
+  return why;
+}
+
 static inline u32 wasi_fd_close(u32 fd) {
   int file = fileOf(fd);
   if (file < 0) return 8;
+  if (listed.open && listed.file == file) listNone();
   return close(file) ? failed() : 0;
 }
 
@@ -206,21 +228,35 @@ static inline u32 wasi_fd_fdstat_get(u32 fd, u32 into) {
   return 0;
 }
 
+// Apple has names of its own for the times to the nanosecond.
+#ifdef __APPLE__
+#define TIME_OF(S, WHICH) timeOf((S).st_##WHICH##timespec)
+#else
+#define TIME_OF(S, WHICH) timeOf((S).st_##WHICH##tim)
+#endif
+
+static inline u64 timeOf(struct timespec t) {
+  return (u64)t.tv_sec * 1000000000 + (u64)t.tv_nsec;
+}
+
+static u32 tell(const struct stat *s, u32 into) {
+  memset(memory + into, 0, 64);
+  i64_store(into, (u64)s->st_dev);
+  i64_store((u64)into + 8, (u64)s->st_ino);
+  memory[into + 16] = (u8)typeOf(s->st_mode);
+  i64_store((u64)into + 24, (u64)s->st_nlink);
+  i64_store((u64)into + 32, (u64)s->st_size);
+  i64_store((u64)into + 40, TIME_OF(*s, a));
+  i64_store((u64)into + 48, TIME_OF(*s, m));
+  i64_store((u64)into + 56, TIME_OF(*s, c));
+  return 0;
+}
+
 static inline u32 wasi_fd_filestat_get(u32 fd, u32 into) {
   struct stat s;
   int file = fileOf(fd);
   if (file < 0) return 8;
-  if (fstat(file, &s)) return failed();
-  memset(memory + into, 0, 64);
-  i64_store(into, (u64)s.st_dev);
-  i64_store((u64)into + 8, (u64)s.st_ino);
-  memory[into + 16] = (u8)typeOf(s.st_mode);
-  i64_store((u64)into + 24, (u64)s.st_nlink);
-  i64_store((u64)into + 32, (u64)s.st_size);
-  i64_store((u64)into + 40, (u64)s.st_atime * 1000000000);
-  i64_store((u64)into + 48, (u64)s.st_mtime * 1000000000);
-  i64_store((u64)into + 56, (u64)s.st_ctime * 1000000000);
-  return 0;
+  return fstat(file, &s) ? failed() : tell(&s, into);
 }
 
 static inline u32 wasi_fd_prestat_get(u32 fd, u32 into) {
@@ -265,6 +301,99 @@ static inline u32 wasi_path_create_directory(u32 fd, u32 path, u32 n) {
   u32 wrong = pathOf(fd, path, n, name, sizeof name);
   if (wrong) return wrong;
   return mkdir(name, 0777) ? failed() : 0;
+}
+
+static inline u32 wasi_path_filestat_get(u32 fd, u32 follow, u32 path, u32 n,
+                                         u32 into) {
+  char name[4096];
+  struct stat s;
+  u32 wrong = pathOf(fd, path, n, name, sizeof name);
+  if (wrong) return wrong;
+  return (follow & 1 ? stat(name, &s) : lstat(name, &s)) ? failed()
+                                                         : tell(&s, into);
+}
+
+// Of a directory, macOS would say no more than that it is not permitted.
+static inline u32 wasi_path_unlink_file(u32 fd, u32 path, u32 n) {
+  char name[4096];
+  struct stat s;
+  u32 wrong = pathOf(fd, path, n, name, sizeof name);
+  if (wrong) return wrong;
+  if (!lstat(name, &s) && S_ISDIR(s.st_mode)) return 31;
+  return unlink(name) ? failed() : 0;
+}
+
+static inline u32 wasi_path_remove_directory(u32 fd, u32 path, u32 n) {
+  char name[4096];
+  u32 wrong = pathOf(fd, path, n, name, sizeof name);
+  if (wrong) return wrong;
+  return rmdir(name) ? failed() : 0;
+}
+
+static u32 typeOfEntry(u8 type) {
+  switch (type) {
+  case DT_BLK: return 1;
+  case DT_CHR: return 2;
+  case DT_DIR: return 3;
+  case DT_REG: return 4;
+  case DT_SOCK: return 6;
+  case DT_LNK: return 7;
+  default: return 0;
+  }
+}
+
+// Writes the entries from the `from`th on: 24 bytes of each, the number of the
+// next among them, and its name. What there is no room for is cut off, and is
+// to be asked for again. Where there was room left, that was all.
+static inline u32 wasi_fd_readdir(u32 fd, u32 into, u32 room, u64 from,
+                                  u32 used) {
+  int file = fileOf(fd);
+  if (file < 0) return 8;
+  if (!listed.open || listed.file != file || from < listed.at) {
+    listNone();
+    int mine = fcntl(file, F_DUPFD_CLOEXEC, 0);
+    if (mine < 0) return failed();
+    listed.open = fdopendir(mine);
+    if (!listed.open) {
+      u32 wrong = failed();
+      close(mine);
+      return wrong;
+    }
+    rewinddir(listed.open);
+    listed.file = file;
+    listed.at = 0;
+    errno = 0;
+    listed.entry = readdir(listed.open);
+    if (!listed.entry && errno) return listFailed();
+  }
+  u32 at = 0;
+  while (listed.entry && at < room) {
+    if (listed.at >= from) {
+      u8 head[24] = {0};
+      u64 next = listed.at + 1, inode = listed.entry->d_ino;
+      u32 length = (u32)strlen(listed.entry->d_name), left = room - at;
+      memcpy(head, &next, 8);
+      memcpy(head + 8, &inode, 8);
+      memcpy(head + 16, &length, 4);
+      head[20] = (u8)typeOfEntry(listed.entry->d_type);
+      memcpy(memory + into + at, head, left < 24 ? left : 24);
+      if (left < 24 + length) {
+        if (left > 24) {
+          memcpy(memory + into + at + 24, listed.entry->d_name, left - 24);
+        }
+        at = room;
+        break;
+      }
+      memcpy(memory + into + at + 24, listed.entry->d_name, length);
+      at += 24 + length;
+    }
+    errno = 0;
+    listed.entry = readdir(listed.open);
+    if (!listed.entry && errno) return listFailed();
+    listed.at++;
+  }
+  i32_store(used, at);
+  return 0;
 }
 
 NEVER static void wasi_proc_exit(u32 status) { exit((int)status); }

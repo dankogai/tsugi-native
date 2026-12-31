@@ -4,6 +4,8 @@
 #   make              build/translate, which bin/tsugi-native runs
 #   make test         the collector's own test, and tsugi's golden tests as
 #                     native programs
+#   make package      build/tsugi-native-PACKAGE.tar.gz, which a release has:
+#                     what it takes to use it, with the translator built
 #
 # TSUGI is the command of a checkout of tsugi.
 
@@ -26,7 +28,18 @@ test: build/translate
 	build/collector
 	TSUGI=$(TSUGI) sh tests/golden.sh
 
+PACKAGE ?= $(shell uname -s)-$(shell uname -m)
+
+# Without COPYFILE_DISABLE macOS puts files of its own beside each.
+package: build/translate
+	rm -rf build/package
+	mkdir -p build/package/tsugi-native/build
+	cp -R bin runtime README.md LICENSE build/package/tsugi-native
+	cp build/translate build/package/tsugi-native/build
+	COPYFILE_DISABLE=1 tar -C build/package -czf \
+	  build/tsugi-native-$(PACKAGE).tar.gz tsugi-native
+
 clean:
 	rm -rf build
 
-.PHONY: all test clean
+.PHONY: all test package clean

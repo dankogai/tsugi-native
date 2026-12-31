@@ -768,12 +768,26 @@ let resultOf(shape:Shape):Kind? {
   }
 }
 
+// The calls of WASI that runtime/wasi.h has.
+let calls:[Bytes] = [
+  'args_get', 'args_sizes_get', 'clock_time_get', 'environ_get',
+  'environ_sizes_get', 'fd_close', 'fd_fdstat_get', 'fd_filestat_get',
+  'fd_pread', 'fd_prestat_dir_name', 'fd_prestat_get', 'fd_pwrite', 'fd_read',
+  'fd_readdir', 'fd_write', 'path_create_directory', 'path_filestat_get',
+  'path_open', 'path_remove_directory', 'path_unlink_file', 'poll_oneoff',
+  'proc_exit', 'random_get',
+]
+
 let functionName(m:Module, f:I64):Bytes {
   if f >= m.imports.count { return 'fn' ++ num(f) }
   let from = m.imports[f]
   if from.module != 'wasi_snapshot_preview1' {
     stop('it imports ' ++ from.module ++ '.' ++ from.name ++
       ', which is for a JavaScript engine: was it built with `--js`?')
+  }
+  if !calls.includes(from.name) {
+    stop('it calls ' ++ from.name ++
+      ' of WASI: is tsugi newer than this tsugi-native?')
   }
   'wasi_' ++ from.name
 }

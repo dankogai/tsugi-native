@@ -1,0 +1,126 @@
+# Makes what a release has: tsugi-native, built, for Linux with glibc, on
+# x86-64 and arm64, and for macOS on an Apple chip. Each package is unpacked
+# and tested on a machine that had no part in building it. For a tag such as
+# v0.1.0 a draft of the release is made of them, which is published by hand.
+# For a branch such as release-0.1.0, or when asked for, from the Actions tab or
+# by `gh workflow run release.yml`, it stops before that.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["release-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TSUGI: ${{ github.workspace }}/tsugi/bin/tsugi
+
+jobs:
+  build:
+    name: build (${{ matrix.package }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, package: linux-glibc-x86_64 }
+          - { os: ubuntu-24.04-arm, package: linux-glibc-arm64 }
+          - { os: macos-latest, package: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: dankogai/tsugi
+          ref: v0.7.15
+          path: tsugi
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: "51.0.0"
+      - name: The tag is the version
+        if: ${{ github.ref_type == 'tag' }}
+        run: test "$(bin/tsugi-native --version)" = "tsugi-native ${GITHUB_REF_NAME#v}"
+      - name: The translator in C
+        run: make build/translate.c
+      # A program runs with the glibc it was built with or a newer one, so it
+      # is built with an old one, 2.28 of 2018, in the image that Python's
+      # packages are built in.
+      - name: The translator, for Linux
+        if: ${{ runner.os == 'Linux' }}
+        run: >-
+          docker run --rm -v "$PWD:/here" -w /here
+          "quay.io/pypa/manylinux_2_28_$(uname -m)" make build/translate
+      - name: The translator, for macOS
+        if: ${{ runner.os == 'macOS' }}
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: make build/translate
+      - run: make package PACKAGE=${{ matrix.package }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.package }}
+          path: build/tsugi-native-*.tar.gz
+          if-no-files-found: error
+
+  test:
+    name: test (${{ matrix.package }}, ${{ matrix.os }}, ${{ matrix.cc }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, package: linux-glibc-x86_64, cc: gcc }
+          - { os: ubuntu-22.04, package: linux-glibc-x86_64, cc: clang }
+          - { os: ubuntu-24.04-arm, package: linux-glibc-arm64, cc: gcc }
+          - { os: ubuntu-22.04-arm, package: linux-glibc-arm64, cc: clang }
+          - { os: macos-latest, package: macos-arm64, cc: clang }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: dankogai/tsugi
+          ref: v0.7.15
+          path: tsugi
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: "51.0.0"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.package }}
+          path: unpacked
+      # Every twentieth golden test: linux.yml runs all of them.
+      - name: The package works
+        run: |
+          $CC --version | head -1
+          cd unpacked
+          tar xzf tsugi-native-*.tar.gz
+          tsugi-native/bin/tsugi-native --version
+          cp -R ../tests tsugi-native/
+          sh tsugi-native/tests/golden.sh directory sys
+          TESTS=1/20 sh tsugi-native/tests/golden.sh
+
+  release:
+    needs: test
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: A draft of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum tsugi-native-*.tar.gz | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --title "tsugi-native ${GITHUB_REF_NAME#v}" \
+            --notes "" tsugi-native-*.tar.gz SHA256SUMS

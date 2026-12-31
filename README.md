@@ -24,27 +24,56 @@ graph TD
 ```
 
 ```sh
-make                                 # once
-../tsugi/bin/tsugi build hello.tsugi # writes hello.wasm
-bin/tsugi-native hello.wasm          # writes hello
+tsugi build hello.tsugi     # writes hello.wasm
+tsugi-native hello.wasm     # writes hello
 ./hello
 ```
 
-`make` wants a checkout of tsugi beside this one, or `TSUGI=` with the way to
-its `bin/tsugi`, [wasmtime](https://wasmtime.dev), and a C compiler, GCC or
-clang. After that only the C compiler is needed, and a program that was made
-needs nothing. `CC` and `CFLAGS` choose another compiler and other options:
-`CC=gcc CFLAGS=-O3 bin/tsugi-native hello.wasm`.
+## Installing it
+
+Each [release](https://github.com/dankogai/tsugi-native/releases) has it built:
+
+| For                                    | Package                                  |
+| -------------------------------------- | ---------------------------------------- |
+| Linux with glibc 2.28 or newer, x86-64 | `tsugi-native-linux-glibc-x86_64.tar.gz` |
+| the same, arm64                        | `tsugi-native-linux-glibc-arm64.tar.gz`  |
+| macOS 11 or newer, on an Apple chip    | `tsugi-native-macos-arm64.tar.gz`        |
+
+Unpack it where it is to stay, and link to the command from a directory of your
+`PATH`:
+
+```sh
+release=https://github.com/dankogai/tsugi-native/releases/download/v0.1.0
+mkdir -p ~/.local/bin
+curl -fsSL $release/tsugi-native-macos-arm64.tar.gz | tar xz -C ~/.local
+ln -s ~/.local/tsugi-native/bin/tsugi-native ~/.local/bin/tsugi-native
+```
+
+It wants a C compiler, GCC or clang, and nothing else: on macOS that is
+`xcode-select --install`, and on Debian and Ubuntu `apt install gcc libc6-dev`.
+A program that was made needs nothing. `CC` and `CFLAGS` choose another compiler
+and other options: `CC=gcc CFLAGS=-O3 tsugi-native hello.wasm`. The packages are
+not signed by Apple, so macOS stops what a browser downloaded; `curl`, as above,
+is fine.
+
+tsugi-native 0.1.0 is tested with tsugi 0.7.15. If a newer tsugi uses what it
+does not know, it stops and says what.
+
+To build it, run `make`. That wants a checkout of tsugi beside this one, or
+`TSUGI=` with the way to its `bin/tsugi`, and [wasmtime](https://wasmtime.dev)
+as well.
+
+## Where it runs
 
 It runs on Linux, on x86-64 and arm64, and on macOS on an Apple chip, by GCC and
 by clang. `make test` runs tsugi's golden tests and examples as native programs,
-566 of them in tsugi 0.7.13, and all of them print what they should. Each runs
+593 of them in tsugi 0.7.15, and all of them print what they should. Each runs
 twice, the second time with a collection after every 128 KiB, or as much as was
 kept if that is more, and with all that is taken back wiped. Those for
 JavaScript are not among them, nor are `trap` and `world_url`, which want more
-than to be run and compared.
-[A workflow](.github/workflows/linux.yml) does that on Linux for each push, with
-tsugi 0.7.12, and has tsugi's compiler, made native, build itself.
+than to be run and compared. [A workflow](.github/workflows/linux.yml) does that
+on Linux for each push, with tsugi 0.7.15, and has tsugi's compiler, made
+native, build itself.
 
 ## What it is
 

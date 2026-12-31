@@ -5,10 +5,14 @@
 #                       write the program to OUT, or to PROGRAM
 #   tsugi-native --c PROGRAM.c [OUT]
 #                       the same of what is in C already
+#   tsugi-native --version
+#                       say which tsugi-native this is
 #
 # CC is the C compiler, GCC or clang, `cc` if it is not said, and CFLAGS are
 # options for it, -O2 if they are not said.
 set -eu
+
+version=0.1.0
 
 self=$0
 while [ -L "$self" ]; do
@@ -30,6 +34,11 @@ compile() {
   ${CC:-cc} ${CFLAGS:--O2} -std=gnu11 -w -ffp-contract=off \
     -fno-strict-aliasing -I "$root/runtime" -o "$2" "$1" -lm
 }
+
+if [ "${1:-}" = --version ]; then
+  echo "tsugi-native $version"
+  exit
+fi
 
 if [ "${1:-}" = --c ]; then
   if [ $# -lt 2 ] || [ $# -gt 3 ]; then usage; fi
