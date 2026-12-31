@@ -4,6 +4,24 @@ Native programs from [tsugi](https://github.com/dankogai/tsugi): it takes a
 `.wasm` that tsugi made and makes a program that runs by itself, with no wasm
 engine.
 
+```mermaid
+graph LR
+  classDef file   fill:#0066cc,stroke:none,color:#fff
+  classDef engine fill:#6b6b6b,stroke:none,color:#fff
+  classDef native fill:#b85c00,stroke:none,color:#fff
+
+  source(hello.tsugi):::file
+  module(hello.wasm):::file
+  wasmtime(wasmtime):::engine
+  js("deno, node, bun"):::engine
+  binary("native binary (NEW!)"):::native
+
+  source -- "tsugi build" --> module
+  module -- "wasmtime run" --> wasmtime
+  module -- "tsugi-js" --> js
+  module -- "tsugi-native" --> binary
+```
+
 ```sh
 make                                 # once
 ../tsugi/bin/tsugi build hello.tsugi # writes hello.wasm
