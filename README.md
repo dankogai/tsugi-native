@@ -15,7 +15,7 @@ graph TD
   module(hello.wasm):::file
   binary("native binary (NEW!)"):::native
   wasmtime(wasmtime):::engine
-  js("deno, node, bun"):::engine
+  js("browsers<br>(Chrome, Safari,<br>Firefox ...),<br>deno, node, bun"):::engine
 
   source -- "tsugi build" --> module
   module -- "tsugi-native" --> binary
