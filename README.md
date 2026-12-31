@@ -5,21 +5,22 @@ Native programs from [tsugi](https://github.com/dankogai/tsugi): it takes a
 engine.
 
 ```mermaid
-graph LR
+%%{init: {"flowchart": {"nodeSpacing": 25}}}%%
+graph TD
   classDef file   fill:#0066cc,stroke:none,color:#fff
   classDef engine fill:#6b6b6b,stroke:none,color:#fff
   classDef native fill:#b85c00,stroke:none,color:#fff
 
   source(hello.tsugi):::file
   module(hello.wasm):::file
+  binary("native binary (NEW!)"):::native
   wasmtime(wasmtime):::engine
   js("deno, node, bun"):::engine
-  binary("native binary (NEW!)"):::native
 
   source -- "tsugi build" --> module
+  module -- "tsugi-native" --> binary
   module -- "wasmtime run" --> wasmtime
   module -- "tsugi-js" --> js
-  module -- "tsugi-native" --> binary
 ```
 
 ```sh
