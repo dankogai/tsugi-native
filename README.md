@@ -14,13 +14,13 @@ graph TD
   source(hello.tsugi):::file
   module(hello.wasm):::file
   binary("native binary (NEW!)"):::native
-  wasmtime(wasmtime):::engine
   js("browsers<br>(Chrome, Safari,<br>Firefox ...),<br>deno, node, bun"):::engine
+  wasmtime(wasmtime):::engine
 
   source -- "tsugi build" --> module
   module -- "tsugi-native" --> binary
-  module -- "wasmtime run" --> wasmtime
   module -- "tsugi-js" --> js
+  module -- "wasmtime run" --> wasmtime
 ```
 
 ```sh
