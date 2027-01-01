@@ -29,6 +29,13 @@ tsugi-native hello.wasm     # writes hello
 ./hello
 ```
 
+Since 0.7.16 tsugi does both at once, by the `tsugi-native` in your `PATH`:
+
+```sh
+tsugi build --native hello.tsugi   # writes hello
+tsugi run --native hello.tsugi     # runs it, and keeps nothing
+```
+
 ## Installing it
 
 Each [release](https://github.com/dankogai/tsugi-native/releases) has it built:
@@ -56,7 +63,7 @@ and other options: `CC=gcc CFLAGS=-O3 tsugi-native hello.wasm`. The packages are
 not signed by Apple, so macOS stops what a browser downloaded; `curl`, as above,
 is fine.
 
-tsugi-native 0.1.0 is tested with tsugi 0.7.15. If a newer tsugi uses what it
+tsugi-native 0.1.0 is tested with tsugi 0.8.0. If a newer tsugi uses what it
 does not know, it stops and says what.
 
 To build it, run `make`. That wants a checkout of tsugi beside this one, or
@@ -67,13 +74,13 @@ as well.
 
 It runs on Linux, on x86-64 and arm64, and on macOS on an Apple chip, by GCC and
 by clang. `make test` runs tsugi's golden tests and examples as native programs,
-593 of them in tsugi 0.7.15, and all of them print what they should. Each runs
+688 of them in tsugi 0.8.0, and all of them print what they should. Each runs
 twice, the second time with a collection after every 128 KiB, or as much as was
 kept if that is more, and with all that is taken back wiped. Those for
 JavaScript are not among them, nor are `trap` and `world_url`, which want more
 than to be run and compared. [A workflow](.github/workflows/linux.yml) does that
-on Linux for each push, with tsugi 0.7.15, and has tsugi's compiler, made
-native, build itself.
+on Linux for each push, with tsugi 0.8.0, and has tsugi's compiler, made native,
+build itself.
 
 ## What it is
 
