@@ -9,6 +9,13 @@ on:
   pull_request:
     paths-ignore: ["**.md", LICENSE]
   workflow_dispatch:
+    inputs: &inputs
+      tsugi:
+        description: The tag, branch or commit of tsugi, if not the release
+        type: string
+  # By daily.yml.
+  workflow_call:
+    inputs: *inputs
 
 permissions:
   contents: read
@@ -40,7 +47,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: dankogai/tsugi
-          ref: v0.8.0
+          ref: ${{ inputs.tsugi || 'v0.8.0' }}
           path: tsugi
       - uses: bytecodealliance/actions/wasmtime/setup@v1
         with:

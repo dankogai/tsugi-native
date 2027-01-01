@@ -1,0 +1,56 @@
+# What linux.yml does, with tsugi as it is on its main that day rather than a
+# release, so that what tsugi begins to use is known here before it is in one.
+# Every day at 18:17 UTC, when it is 3:17 in Japan, and when asked, from the
+# Actions tab or by `gh workflow run daily.yml`. A day when neither of the two
+# has changed since they passed together is passed over.
+name: Daily
+
+on:
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The commit is settled once, for all the machines.
+  which:
+    runs-on: ubuntu-latest
+    outputs:
+      tsugi: ${{ steps.main.outputs.commit }}
+      passed: ${{ steps.passed.outputs.cache-hit }}
+    steps:
+      - name: The commit that tsugi's main is at
+        id: main
+        run: |
+          commit=$(git ls-remote https://github.com/dankogai/tsugi \
+            refs/heads/main | cut -f 1)
+          test -n "$commit"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+          echo "tsugi: $commit" >>"$GITHUB_STEP_SUMMARY"
+      # What is kept says by its key alone which two passed.
+      - name: Whether it has passed before
+        id: passed
+        uses: actions/cache/restore@v6
+        with:
+          path: passed
+          key: passed-${{ steps.main.outputs.commit }}-${{ github.sha }}
+          lookup-only: true
+
+  linux:
+    needs: which
+    if: ${{ needs.which.outputs.passed != 'true' }}
+    uses: ./.github/workflows/linux.yml
+    with:
+      tsugi: ${{ needs.which.outputs.tsugi }}
+
+  passed:
+    needs: [which, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - run: date >passed
+      - uses: actions/cache/save@v6
+        with:
+          path: passed
+          key: passed-${{ needs.which.outputs.tsugi }}-${{ github.sha }}

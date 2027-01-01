@@ -80,7 +80,8 @@ kept if that is more, and with all that is taken back wiped. Those for
 JavaScript are not among them, nor are `trap` and `world_url`, which want more
 than to be run and compared. [A workflow](.github/workflows/linux.yml) does that
 on Linux for each push, with tsugi 0.8.0, and has tsugi's compiler, made native,
-build itself.
+build itself. [Another](.github/workflows/daily.yml) does the same each day with
+tsugi's main as it is then.
 
 ## What it is
 
